@@ -50,13 +50,13 @@ tasks:
       - swag init -g cmd/api/main.go -o docs
 
   dev:install-tools:
-    desc: Install the CI tools at the versions the shared go-ci.yml pins, plus swag
+    desc: Install the CI tools at the versions the shared go-ci.yml pins, plus swag at go.mod's version
     cmds:
       - go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
       - go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
       - go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
       - go install github.com/gordonklaus/ineffassign@v0.2.0
-      - go install github.com/swaggo/swag/cmd/swag@latest
+      - go install github.com/swaggo/swag/cmd/swag@v1.16.6
       - echo "All development tools installed successfully!"
 
   # Code quality
@@ -67,9 +67,9 @@ tasks:
       - golangci-lint run --timeout=5m
 
   format:
-    desc: Format code with gofmt
+    desc: Format code with golangci-lint's formatters
     cmds:
-      - gofmt -w .
+      - golangci-lint fmt
 
   vet:
     desc: Run go vet
@@ -115,7 +115,7 @@ tasks:
   lint:markdown:
     desc: Lint Markdown files
     cmds:
-      - npx --yes markdownlint-cli2@latest
+      - npx --yes markdownlint-cli2@0.24.2
 
   # CI/CD
   ci:all:
@@ -144,5 +144,5 @@ tasks:
     cmds:
       - task: format
       - task: tidy
-      - npx --yes markdownlint-cli2@latest --fix
+      - npx --yes markdownlint-cli2@0.24.2 --fix
       - echo "All fixable issues resolved!"
