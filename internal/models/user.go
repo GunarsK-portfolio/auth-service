@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	TokenTypeEmailVerification = "email_verification" //nolint:gosec // Not a credential
-	TokenTypePasswordReset     = "password_reset"     //nolint:gosec // Not a credential
+	TokenTypeEmailVerification = "email_verification" // #nosec G101 -- token type name, not a credential
+	TokenTypePasswordReset     = "password_reset"     // #nosec G101 -- token type name, not a credential
 )
 
 // HashToken returns the SHA-256 hex digest of a raw token string.
