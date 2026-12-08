@@ -1109,13 +1109,13 @@ func (s *authService) checkRateLimit(ctx context.Context, key string) error {
 }
 
 func (s *authService) invalidateAllSessions(ctx context.Context, userID int64) error {
-	pattern := fmt.Sprintf("refresh_token:%d:*", userID)
-	iter := s.redis.Scan(ctx, 0, pattern, 100).Iterator()
-	for iter.Next(ctx) {
-		if err := s.redis.Del(ctx, iter.Val()).Err(); err != nil {
+	prefix := fmt.Sprintf(redisRefreshTokenPrefix, userID, "")
+	iter := s.redis.Scan(ctx, 0, prefix+"*", 100).Iterator()
+	for key := range iter.Vals(ctx) {
+		if err := s.redis.Del(ctx, key).Err(); err != nil {
 			return fmt.Errorf("failed to delete session key: %w", err)
 		}
-		sessionID := iter.Val()[len(fmt.Sprintf("refresh_token:%d:", userID)):]
+		sessionID := key[len(prefix):]
 		if err := s.redis.Del(ctx, fmt.Sprintf(redisRefreshTokenGracePrefix, userID, sessionID)).Err(); err != nil {
 			return fmt.Errorf("failed to delete grace key: %w", err)
 		}
