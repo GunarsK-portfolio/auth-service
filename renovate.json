@@ -65,6 +65,12 @@
       "allowedVersions": "<19"
     },
     {
+      "description": "gin-swagger v1.6.1 serves only swaggo/files v1's webdav handler; v2 exports an fs.FS it cannot take",
+      "matchPackageNames": ["github.com/swaggo/files"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
       "description": "Our own workflows and portfolio-common skip the release-age wait",
       "matchPackageNames": ["GunarsK-portfolio/workflows", "github.com/GunarsK-portfolio/portfolio-common"],
       "minimumReleaseAge": null

@@ -19,7 +19,7 @@ JWT-based authentication service with refresh token support.
 
 ## Tech Stack
 
-- **Language**: Go 1.27.4
+- **Language**: Go 1.27.5
 - **Framework**: Gin
 - **Database**: PostgreSQL (GORM)
 - **Cache**: Redis
@@ -27,7 +27,7 @@ JWT-based authentication service with refresh token support.
 
 ## Prerequisites
 
-- Go 1.27.4+
+- Go 1.27.5+
 - Node.js 22+ and npm 11.10+
 - PostgreSQL (or use Docker Compose)
 - Redis (or use Docker Compose)
