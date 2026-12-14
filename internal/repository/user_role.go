@@ -11,6 +11,7 @@ import (
 // UserRoleRepository handles user-role assignment data access.
 type UserRoleRepository interface {
 	AssignRole(ctx context.Context, userID int64, roleCode string) error
+	HasRoleHolder(ctx context.Context, roleCode string) (bool, error)
 }
 
 type userRoleRepository struct {
@@ -36,4 +37,17 @@ func (r *userRoleRepository) AssignRole(ctx context.Context, userID int64, roleC
 		return fmt.Errorf("failed to assign role %s to user %d: %w", roleCode, userID, err)
 	}
 	return nil
+}
+
+// HasRoleHolder reports whether any user holds the role.
+func (r *userRoleRepository) HasRoleHolder(ctx context.Context, roleCode string) (bool, error) {
+	var count int64
+	err := r.db.WithContext(ctx).Model(&models.UserRole{}).
+		Joins("JOIN roles ON roles.id = user_roles.role_id").
+		Where("roles.code = ?", roleCode).
+		Count(&count).Error
+	if err != nil {
+		return false, fmt.Errorf("failed to count holders of role %s: %w", roleCode, err)
+	}
+	return count > 0, nil
 }

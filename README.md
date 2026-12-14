@@ -9,10 +9,10 @@ JWT-based authentication service with refresh token support.
 
 ## Features
 
-- User registration and login
+- User login
 - JWT access and refresh tokens with RBAC scopes
 - Role-based access control (RBAC) with hierarchical permissions
-- Token refresh endpoint (scopes preserved from refresh token)
+- Token refresh endpoint (profile and scopes reloaded from the database)
 - Redis-based session management
 - Password hashing with bcrypt
 - RESTful API with Swagger documentation
@@ -31,6 +31,7 @@ JWT-based authentication service with refresh token support.
 - Node.js 22+ and npm 11.10+
 - PostgreSQL (or use Docker Compose)
 - Redis (or use Docker Compose)
+- LocalStack SQS (or use Docker Compose)
 
 ## Project Structure
 
@@ -40,11 +41,12 @@ auth-service/
 │   └── api/              # Application entrypoint
 ├── internal/
 │   ├── config/           # Configuration
-│   ├── database/         # Database connection
+│   ├── email/            # Email rendering and queueing
 │   ├── handlers/         # HTTP handlers
 │   ├── middleware/       # HTTP middleware
 │   ├── models/           # Data models
 │   ├── repository/       # Data access layer
+│   ├── routes/           # Route registration
 │   └── service/          # Business logic
 ├── pkg/
 │   └── redis/            # Redis utilities
@@ -61,35 +63,18 @@ docker compose up -d
 
 ### Local Development
 
-1. Copy environment file:
+1. Create `.env` from `.env.example` with the shared credentials:
 
 ```bash
-cp .env.example .env
-```
-
-1. Update `.env` with your configuration:
-
-```env
-PORT=8084
-DB_HOST=localhost
-DB_PORT=5432
-DB_USER=portfolio_user
-DB_PASSWORD=portfolio_pass
-DB_NAME=portfolio
-REDIS_HOST=localhost
-REDIS_PORT=6379
-REDIS_PASSWORD=
-ENVIRONMENT=development
-JWT_SECRET=your-secret-key-change-in-production
-JWT_ACCESS_EXPIRY=15m
-JWT_REFRESH_EXPIRY=168h
+# From infrastructure directory
+task env:sync
 ```
 
 1. Start infrastructure (if not running):
 
 ```bash
 # From infrastructure directory
-docker compose up -d postgres redis flyway
+docker compose up -d postgres redis localstack flyway
 ```
 
 1. Run the service:
@@ -146,39 +131,37 @@ go test ./...                             # Test
 
 ## API Endpoints
 
-Base URL: `http://localhost:8084/api/v1/auth`
-
 ### Health Check
 
+Base URL: `http://localhost:8084`
+
 - `GET /health` - Service health status
+- `GET /livez` - Liveness, answers without checking dependencies
 
 ### Authentication
 
-- `POST /register` - Register new user
+Base URL: `http://localhost:8084/api/v1/auth`
+
 - `POST /login` - Login and receive tokens
 - `POST /refresh` - Refresh access token
 - `POST /logout` - Logout and invalidate tokens
-
-### Example: Register
-
-```bash
-curl -X POST http://localhost:8084/api/v1/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{
-    "username": "newuser",
-    "email": "user@example.com",
-    "password": "securepassword",
-    "role_code": "read-only"
-  }'
-```
+- `POST /validate` - Validate an access token
+- `GET /token-status` - Remaining access token lifetime and claims
+- `POST /send-verification` - Send an email verification link
+- `POST /verify-email` - Verify an email address
+- `PATCH /profile` - Update username, email or display name
+- `POST /change-password` - Change password
+- `POST /forgot-password` - Send a password reset link
+- `POST /reset-password` - Reset password with a token
 
 ### Example: Login
 
 ```bash
 curl -X POST http://localhost:8084/api/v1/auth/login \
   -H "Content-Type: application/json" \
+  -H "Origin: https://localhost:8443" \
   -d '{
-    "email": "user@example.com",
+    "identifier": "user@example.com",
     "password": "securepassword"
   }'
 ```
@@ -213,7 +196,9 @@ Key configuration groups:
 - **Redis**: Session store configuration
 - **JWT**: Token signing and expiry settings
 - **Cookie**: HttpOnly cookie configuration for secure auth
-- **Registration**: Denied role codes for self-registration
+- **Queue**: The `emails` SQS queue pair for verification and reset emails
+- **Admin bootstrap**: Credentials of the admin user created at startup if
+  none exists
 - **Server**: Port, environment, logging
 - **CORS**: Allowed origins for cross-origin requests
 
@@ -281,8 +266,8 @@ Hierarchical permission levels: `none` < `read` < `edit` < `delete`
 ### How It Works
 
 1. **Login**: User's role scopes are fetched from DB and embedded in JWT tokens
-2. **Refresh**: Scopes are preserved from the refresh token (no DB query needed)
-3. **Role Changes**: Take effect on next login (not during active session)
+2. **Refresh**: Scopes are fetched from DB again and embedded in the new tokens
+3. **Role Changes**: Take effect on the next refresh
 
 ### Token Claims
 

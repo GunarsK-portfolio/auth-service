@@ -6,7 +6,7 @@ The auth-service uses Go's standard `testing` package for unit tests.
 This is a JWT authentication service that handles user login, token refresh,
 logout, and session management via Redis.
 
-Current coverage: 82% on service, 100% on handlers, 100% on middleware
+Current coverage: 72% on service, 73% on handlers, 100% on middleware, 48% on config
 
 ## Quick Commands
 
@@ -36,30 +36,34 @@ go test -v -run TestLogin ./internal/service/
 
 ## Test Files
 
-**`internal/service/auth_test.go`** - 45 tests
+**`internal/service/auth_test.go`** - 69 tests
 
 | Category | Tests | Coverage |
 | -------- | ----- | -------- |
-| Constructor | 2 | Service initialization, interface compliance |
-| Login | 6 | Success, user not found, wrong password, empty credentials, Redis failure, context cancellation |
+| Constructor | 1 | Service initialization |
+| Login | 8 | Success, user not found, wrong password, empty credentials, Redis failure, context cancellation, email identifier, email claims in token |
 | Login Remember Me | 2 | remember_me stored in Redis, default false stored |
-| Scopes | 5 | Login with scopes, login with nil scopes, GetUserScopes error, refresh preserves scopes, scopes not refetched |
-| Logout | 4 | Success, invalid/expired token, Redis failure |
-| Logout Remember Me | 1 | Cleans up remember_me key |
-| Refresh Token | 6 | Success, invalid/expired token, not in Redis, mismatch, Redis failure |
+| Scopes | 5 | Login with scopes, login with nil scopes, GetUserScopes error, refresh keeps scopes, refresh refetches scopes from DB |
+| Logout | 7 | Success, invalid/expired token, session not found, Redis failure, cleans remember_me and grace keys |
+| Refresh Token | 10 | Success, invalid/expired token, malformed session ID, not in Redis, mismatch, Redis failure, grace token accepted/expired, double rotation |
 | Refresh Remember Me | 3 | Preserves true, preserves false, defaults false on Redis miss |
-| Validate Token | 4 | Valid token, invalid token, expired token, almost-expired |
 | Concurrency | 2 | Concurrent logins, concurrent refresh |
-| Register | 10 | Success, success with role, username/email taken, role not allowed, rpg-admin blocked, invalid role, password length, create failure |
+| Verify Email | 4 | Success, token not found, password reset token rejected, email mismatch |
+| Update Profile | 5 | Display name, email change resets verification, email taken, username change, username taken |
+| Change Password | 4 | Success, wrong current password, too short, too long |
+| Send Verification | 3 | Already verified, email not configured, rate limit |
+| Forgot Password | 6 | Success, user not found, email not verified, email not configured, rate limit, DB error |
+| Reset Password | 7 | Success, token not found, token expired, too short, too long, DB error, invalidates sessions |
+| Bootstrap Admin | 2 | Creates the verified admin with the admin role, skips when an admin exists |
 
-**`internal/handlers/auth_test.go`** - 49 tests
+**`internal/handlers/auth_test.go`** - 57 tests
 
 | Category | Tests | Coverage |
 | -------- | ----- | -------- |
-| Login | 6 | Success with cookies, scopes in response, invalid credentials, missing username/password, invalid JSON |
+| Login | 7 | Success with cookies, scopes in response, invalid credentials, missing identifier/password, invalid JSON, email identifier |
 | Login Remember Me | 3 | Persistent cookies when true, session cookies when false, default false |
-| Logout | 4 | Success (cookie), success (header), no token, service error |
-| Refresh | 3 | Success with new cookies, no token, invalid token |
+| Logout | 7 | Success (cookie), success (header), no token, no session cookie, service error, invalid token, session not found |
+| Refresh | 4 | Success with new cookies, no token, no session cookie, invalid token |
 | Refresh Remember Me | 2 | Preserves remember_me preference, session cookies when not remembered |
 | Validate | 3 | Success with claims, invalid token, missing token |
 | TokenStatus | 5 | Success with scopes (cookie), success (header), no token, invalid token, expired token |
@@ -67,7 +71,16 @@ go test -v -run TestLogin ./internal/service/
 | Constructor | 1 | NewAuthHandler initialization |
 | Cookie Priority | 2 | Cookie preferred over header for logout/token-status |
 | Security | 2 | Tokens not exposed in response body (login, refresh) |
-| Register | 16 | Success, username/email taken, invalid/not allowed role, missing fields, invalid email, password length validation, invalid JSON, service error |
+| Forgot Password | 8 | Success, always 200, missing/disallowed origin, rate limited, missing/invalid email, internal error still 200 |
+| Reset Password | 8 | Success, token not found, token expired, too long, missing token/password, too short, service error |
+| Update Profile | 2 | Username change, username taken 409 |
+| redactPII | 1 | Email and string masking |
+
+**`internal/config/config_test.go`** - 5 tests
+
+| Category | Tests | Coverage |
+| -------- | ----- | -------- |
+| Admin Bootstrap | 5 | Unset, set, half-set panics, invalid email panics, password outside 8-72 bytes panics |
 
 **`internal/handlers/cookie_test.go`** - 6 tests
 
@@ -92,7 +105,7 @@ go test -v -run TestLogin ./internal/service/
 | Helper Functions | 6 | extractOrigin URL parsing, malformed URL handling, null/empty string |
 
 Tests are organized in: `auth_test.go` (service), `auth_test.go` (handlers),
-`cookie_test.go`, `csrf_test.go`.
+`cookie_test.go`, `csrf_test.go`, `config_test.go`.
 
 **Note**: JWT tests are in portfolio-common. See `portfolio-common/TESTING.md`.
 
@@ -147,7 +160,7 @@ token := helper.GetAccessToken(c)
 **Test Helpers**: Factory functions for consistent test data
 
 ```go
-service, mr, mockRepo := setupTestAuthService(t)
+service, mr, mockRepo, mockVerify := setupTestAuthService(t)
 defer mr.Close()
 
 passwordHash := hashPassword(t, "testpassword")
@@ -160,7 +173,6 @@ passwordHash := hashPassword(t, "testpassword")
 - Full login flow with token generation and Redis storage
 - Logout with token removal from Redis
 - Token refresh with rotation (old token invalidated)
-- Token validation with TTL calculation
 
 ### Error Cases
 
@@ -178,7 +190,6 @@ passwordHash := hashPassword(t, "testpassword")
 
 - Concurrent login attempts (thread safety)
 - Concurrent refresh with same token (race conditions)
-- Almost-expired tokens (boundary TTL)
 - Cookie extraction from missing cookies
 
 ## Service Characteristics
@@ -194,7 +205,7 @@ The auth-service is an HTTP API (not a worker):
 1. **Login**: Validate credentials → Fetch scopes → Generate tokens
    → Store remember_me → Set cookies
 2. **Refresh**: Validate cookie → Check Redis → Read remember_me
-   → Use scopes from token → Set cookies
+   → Reload user and scopes from DB → Set cookies
 3. **Logout**: Parse token → Delete from Redis → Delete remember_me → Clear cookies
 4. **Validate**: Parse token → Verify signature → Return TTL and claims
 
@@ -202,9 +213,9 @@ The auth-service is an HTTP API (not a worker):
 
 - Access tokens: Short-lived (15m default), httpOnly cookie, includes scopes
 - Refresh tokens: Long-lived (7d default), stored in Redis, includes scopes
-- Token rotation: Refresh generates new pair, invalidates old, preserves scopes
+- Token rotation: Refresh generates new pair, invalidates old, reloads scopes
 - Remember me: Stored in Redis, controls cookie persistence (session vs persistent)
-- Scopes: Fetched from DB on login only (no DB hit on refresh)
+- Scopes: Fetched from DB on login and on every refresh
 
 ## Contributing Tests
 
