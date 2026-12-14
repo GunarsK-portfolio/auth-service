@@ -25,12 +25,37 @@ services:
       timeout: 5s
       retries: 5
 
+  localstack:
+    image: localstack/localstack:4.14@sha256:3ebc37595918b8accb852f8048fef2aff047d465167edd655528065b07bc364a
+    environment:
+      SERVICES: sqs
+      DEBUG: 0
+      AWS_DEFAULT_REGION: ${AWS_REGION}
+    ports:
+      - "127.0.0.1:4566:4566"
+    volumes:
+      - localstack_data:/var/lib/localstack
+      - ./docker/localstack:/etc/localstack/init/ready.d:ro
+    healthcheck:
+      # Healthy only once the init scripts have all succeeded, so auth-service starts after its queues exist
+      test:
+        - CMD-SHELL
+        - >-
+          r=$$(curl -sf http://localhost:4566/_localstack/init/ready) &&
+          echo "$$r" | grep -q '"completed": true' && ! echo "$$r" | grep -q ERROR
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+      start_interval: 2s
+
   auth-service:
     build: .
     ports:
       - "8084:8084"
     environment:
       - PORT=8084
+      - ENVIRONMENT=development
       - DB_HOST=postgres
       - DB_PORT=5432
       - DB_USER=portfolio_user
@@ -41,15 +66,23 @@ services:
       - JWT_SECRET=your-secret-key-change-in-production
       - JWT_ACCESS_EXPIRY=15m
       - JWT_REFRESH_EXPIRY=168h
-      - MESSAGING_API_URL=${MESSAGING_API_URL}
-      - SERVICE_USER_NAME=${SERVICE_USER_NAME}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS}
       - VERIFY_RATE_LIMIT_MAX=${VERIFY_RATE_LIMIT_MAX}
       - VERIFY_RATE_LIMIT_WINDOW=${VERIFY_RATE_LIMIT_WINDOW}
+      - SQS_QUEUE_URL=http://localstack:4566/000000000000/emails
+      - SQS_DLQ_URL=http://localstack:4566/000000000000/emails_dlq
+      - SQS_REGION=${AWS_REGION}
+      - SQS_ENDPOINT=http://localstack:4566
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      localstack:
+        condition: service_healthy
 
 volumes:
   postgres_data:
+  localstack_data:

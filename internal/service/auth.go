@@ -11,11 +11,6 @@ import (
 	"log/slog"
 	"time"
 
-	"encoding/json"
-	"io"
-	"net/http"
-	"strings"
-
 	"github.com/GunarsK-portfolio/auth-service/internal/email"
 	"github.com/GunarsK-portfolio/auth-service/internal/models"
 	"github.com/GunarsK-portfolio/auth-service/internal/repository"
@@ -23,14 +18,10 @@ import (
 	"github.com/GunarsK-portfolio/portfolio-common/logger"
 	jwtlib "github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/bcrypt"
-	"golang.org/x/oauth2"
 	"gorm.io/gorm"
 )
-
-var ErrGoogleOAuthDisabled = errors.New("google oauth is not configured")
 
 const (
 	redisRefreshTokenPrefix      = "refresh_token:%d:%s"
@@ -39,34 +30,29 @@ const (
 	refreshGracePeriod           = 5 * time.Minute
 )
 
-var (
-	ErrInvalidCredentials         = errors.New("invalid credentials")
-	ErrUserNotFound               = errors.New("user not found")
-	ErrUsernameTaken              = errors.New("username already taken")
-	ErrEmailTaken                 = errors.New("email already taken")
-	ErrInvalidRoleCode            = errors.New("invalid role code")
-	ErrRoleNotAllowed             = errors.New("role not allowed for self-registration")
-	ErrPasswordTooLong            = errors.New("password exceeds 72 bytes")
-	ErrInvalidRefreshToken        = errors.New("invalid refresh token")
-	ErrSessionNotFound            = errors.New("session not found")
-	ErrInvalidToken               = errors.New("invalid or expired token")
-	ErrAlreadyVerified            = errors.New("email already verified")
-	ErrTokenNotFound              = errors.New("verification token not found")
-	ErrTokenEmailMismatch         = errors.New("verification token email does not match current email")
-	ErrRateLimited                = errors.New("rate limit exceeded")
-	ErrPasswordMismatch           = errors.New("current password is incorrect")
-	ErrEmailNotConfigured         = errors.New("email service not configured")
-	ErrTokenExpired               = errors.New("token has expired")
-	ErrOAuthUserCannotChangeEmail = errors.New("oauth-only users cannot change email")
-	ErrPasswordAlreadySet         = errors.New("password already set")
-	ErrPasswordTooShort           = errors.New("password must be at least 8 characters")
+// adminUsername and adminRoleCode name the account BootstrapAdmin creates.
+const (
+	adminUsername = "admin"
+	adminRoleCode = "admin"
 )
 
-// LoginRequest contains credentials for user login.
-type LoginRequest struct {
-	Username string `json:"username" binding:"required"`
-	Password string `json:"password" binding:"required"`
-}
+var (
+	ErrInvalidCredentials  = errors.New("invalid credentials")
+	ErrUserNotFound        = errors.New("user not found")
+	ErrUsernameTaken       = errors.New("username already taken")
+	ErrEmailTaken          = errors.New("email already taken")
+	ErrPasswordTooLong     = errors.New("password exceeds 72 bytes")
+	ErrInvalidRefreshToken = errors.New("invalid refresh token")
+	ErrSessionNotFound     = errors.New("session not found")
+	ErrInvalidToken        = errors.New("invalid or expired token")
+	ErrAlreadyVerified     = errors.New("email already verified")
+	ErrTokenNotFound       = errors.New("verification token not found")
+	ErrTokenEmailMismatch  = errors.New("verification token email does not match current email")
+	ErrRateLimited         = errors.New("rate limit exceeded")
+	ErrPasswordMismatch    = errors.New("current password is incorrect")
+	ErrEmailNotConfigured  = errors.New("email service not configured")
+	ErrTokenExpired        = errors.New("token has expired")
+)
 
 // LoginResponse contains JWT tokens returned after successful login.
 type LoginResponse struct {
@@ -81,21 +67,6 @@ type LoginResponse struct {
 	Scopes        map[string]string `json:"-"`
 	RememberMe    bool              `json:"-"`
 	SessionID     string            `json:"-"`
-}
-
-// RegisterRequest contains data for user registration.
-type RegisterRequest struct {
-	Username string `json:"username"`
-	Email    string `json:"email"`
-	Password string `json:"password"`
-	RoleCode string `json:"role_code"`
-}
-
-// RegisterResponse contains the newly created user data.
-type RegisterResponse struct {
-	UserID   int64  `json:"user_id"`
-	Username string `json:"username"`
-	Email    string `json:"email"`
 }
 
 // ProfileUpdateRequest contains fields for updating user profile.
@@ -125,20 +96,14 @@ type AuthService interface {
 	Login(ctx context.Context, identifier, password string, rememberMe bool) (*LoginResponse, error)
 	Logout(ctx context.Context, token, sessionID string) error
 	RefreshToken(ctx context.Context, refreshToken, sessionID string) (*LoginResponse, error)
-	ValidateToken(token string) (int64, error)
 	ValidateTokenWithClaims(token string) (int64, *jwt.Claims, error)
-	Register(ctx context.Context, req RegisterRequest) (*RegisterResponse, error)
 	SendVerification(ctx context.Context, userID int64, emailFromClaims, origin string) error
 	VerifyEmail(ctx context.Context, token string) error
 	UpdateProfile(ctx context.Context, userID int64, req ProfileUpdateRequest) (*ProfileResponse, error)
 	ChangePassword(ctx context.Context, userID int64, req ChangePasswordRequest) error
 	ForgotPassword(ctx context.Context, email, origin string) error
 	ResetPassword(ctx context.Context, token, newPassword string) error
-	GoogleAuthURL(state string) (string, error)
-	GoogleCallback(ctx context.Context, code string, rememberMe bool) (*LoginResponse, error)
-	HasPassword(ctx context.Context, userID int64) (bool, error)
-	GetLinkedProviders(ctx context.Context, userID int64) ([]string, error)
-	SetPassword(ctx context.Context, userID int64, newPassword string) error
+	BootstrapAdmin(ctx context.Context, email, password string) (bool, error)
 }
 
 type authService struct {
@@ -150,12 +115,9 @@ type authService struct {
 	redis                 *redis.Client
 	emailClient           email.Sender
 	log                   *slog.Logger
-	deniedSelfAssignRoles map[string]bool
 	verifyRateLimitMax    int64
 	verifyRateLimitWindow time.Duration
-	oauthRepo             repository.OAuthAccountRepository
 	userRoleRepo          repository.UserRoleRepository
-	googleOAuth           *oauth2.Config
 }
 
 // NewAuthService creates a new AuthService instance.
@@ -163,51 +125,49 @@ func NewAuthService(
 	db *gorm.DB,
 	userRepo repository.UserRepository,
 	verifyRepo repository.VerificationTokenRepository,
-	oauthRepo repository.OAuthAccountRepository,
 	userRoleRepo repository.UserRoleRepository,
 	jwtService jwt.Service,
 	jwtSecret string,
 	redisClient *redis.Client,
 	emailClient email.Sender,
 	log *slog.Logger,
-	deniedRoles []string,
 	verifyRateLimitMax int64,
 	verifyRateLimitWindow time.Duration,
-	googleOAuth *oauth2.Config,
 ) AuthService {
-	denied := make(map[string]bool, len(deniedRoles))
-	for _, r := range deniedRoles {
-		denied[r] = true
-	}
-
 	return &authService{
 		db:                    db,
 		userRepo:              userRepo,
 		verifyRepo:            verifyRepo,
-		oauthRepo:             oauthRepo,
 		userRoleRepo:          userRoleRepo,
 		jwtService:            jwtService,
 		jwtSecret:             jwtSecret,
 		redis:                 redisClient,
 		emailClient:           emailClient,
 		log:                   log,
-		deniedSelfAssignRoles: denied,
 		verifyRateLimitMax:    verifyRateLimitMax,
 		verifyRateLimitWindow: verifyRateLimitWindow,
-		googleOAuth:           googleOAuth,
 	}
 }
 
-func ptrString(s string) *string { return &s }
+// txRepos is the repository set a transaction body writes through.
+type txRepos struct {
+	user     repository.UserRepository
+	verify   repository.VerificationTokenRepository
+	userRole repository.UserRoleRepository
+}
 
-// runInTx executes fn inside a database transaction when a DB handle is
-// available. In test environments where db is nil the callback receives nil
-// (callers must guard repo construction accordingly).
-func (s *authService) runInTx(ctx context.Context, fn func(tx *gorm.DB) error) error {
+// runInTx runs fn on repositories bound to one transaction, or on the service's own when db is nil (tests).
+func (s *authService) runInTx(ctx context.Context, fn func(r txRepos) error) error {
 	if s.db == nil {
-		return fn(nil)
+		return fn(txRepos{user: s.userRepo, verify: s.verifyRepo, userRole: s.userRoleRepo})
 	}
-	return s.db.WithContext(ctx).Transaction(fn)
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return fn(txRepos{
+			user:     repository.NewUserRepository(tx),
+			verify:   repository.NewVerificationTokenRepository(tx),
+			userRole: repository.NewUserRoleRepository(tx),
+		})
+	})
 }
 
 func (s *authService) Login(ctx context.Context, identifier, password string, rememberMe bool) (*LoginResponse, error) {
@@ -216,14 +176,44 @@ func (s *authService) Login(ctx context.Context, identifier, password string, re
 		return nil, ErrInvalidCredentials
 	}
 
-	if user.PasswordHash == nil {
-		return nil, ErrInvalidCredentials
-	}
-	if err := bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(password)); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
 		return nil, ErrInvalidCredentials
 	}
 
-	return s.issueTokensForUser(ctx, user.ID, rememberMe)
+	scopes, err := s.userRepo.GetUserScopes(ctx, user.ID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get user scopes: %w", err)
+	}
+
+	accessToken, refreshToken, displayName, err := s.signTokenPair(user, scopes)
+	if err != nil {
+		return nil, err
+	}
+
+	refreshExpiry := s.jwtService.GetRefreshExpiry()
+	sessionID := uuid.New().String()
+
+	if _, err := s.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.Set(ctx, fmt.Sprintf(redisRefreshTokenPrefix, user.ID, sessionID), refreshToken, refreshExpiry)
+		pipe.Set(ctx, fmt.Sprintf(redisRememberMePrefix, user.ID, sessionID), rememberFlag(rememberMe), refreshExpiry)
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("failed to store session: %w", err)
+	}
+
+	return &LoginResponse{
+		AccessToken:   accessToken,
+		RefreshToken:  refreshToken,
+		ExpiresIn:     int64(s.jwtService.GetAccessExpiry().Seconds()),
+		UserID:        user.ID,
+		Username:      user.Username,
+		Email:         user.Email,
+		EmailVerified: user.EmailVerified,
+		DisplayName:   displayName,
+		Scopes:        scopes,
+		RememberMe:    rememberMe,
+		SessionID:     sessionID,
+	}, nil
 }
 
 func (s *authService) Logout(ctx context.Context, token, sessionID string) error {
@@ -293,31 +283,17 @@ func (s *authService) RefreshToken(ctx context.Context, refreshToken, sessionID 
 		return nil, fmt.Errorf("failed to fetch scopes for refresh: %w", err)
 	}
 
-	displayName := ""
-	if user.DisplayName != nil {
-		displayName = *user.DisplayName
-	}
-
-	accessToken, err := s.signToken(user.ID, user.Username, user.Email, user.EmailVerified, displayName, freshScopes, s.jwtService.GetAccessExpiry())
-	if err != nil {
-		return nil, err
-	}
-
-	newRefreshToken, err := s.signToken(user.ID, user.Username, user.Email, user.EmailVerified, displayName, freshScopes, s.jwtService.GetRefreshExpiry())
+	accessToken, newRefreshToken, _, err := s.signTokenPair(user, freshScopes)
 	if err != nil {
 		return nil, err
 	}
 
 	refreshExpiry := s.jwtService.GetRefreshExpiry()
 
-	rememberVal := "0"
-	if rememberMe {
-		rememberVal = "1"
-	}
 	if _, err := s.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.Set(ctx, fmt.Sprintf(redisRefreshTokenGracePrefix, claims.UserID, sessionID), storedToken, refreshGracePeriod)
 		pipe.Set(ctx, fmt.Sprintf(redisRefreshTokenPrefix, claims.UserID, sessionID), newRefreshToken, refreshExpiry)
-		pipe.Set(ctx, fmt.Sprintf(redisRememberMePrefix, claims.UserID, sessionID), rememberVal, refreshExpiry)
+		pipe.Set(ctx, fmt.Sprintf(redisRememberMePrefix, claims.UserID, sessionID), rememberFlag(rememberMe), refreshExpiry)
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("failed to update session: %w", err)
@@ -330,20 +306,6 @@ func (s *authService) RefreshToken(ctx context.Context, refreshToken, sessionID 
 		RememberMe:   rememberMe,
 		SessionID:    sessionID,
 	}, nil
-}
-
-func (s *authService) ValidateToken(token string) (int64, error) {
-	claims, err := s.jwtService.ValidateToken(token)
-	if err != nil {
-		return 0, err
-	}
-
-	ttl := int64(time.Until(claims.ExpiresAt.Time).Seconds())
-	if ttl < 0 {
-		ttl = 0
-	}
-
-	return ttl, nil
 }
 
 func (s *authService) ValidateTokenWithClaims(token string) (int64, *jwt.Claims, error) {
@@ -360,83 +322,41 @@ func (s *authService) ValidateTokenWithClaims(token string) (int64, *jwt.Claims,
 	return ttl, claims, nil
 }
 
-func (s *authService) Register(ctx context.Context, req RegisterRequest) (*RegisterResponse, error) {
-	if len([]byte(req.Password)) > 72 {
-		return nil, ErrPasswordTooLong
-	}
-
-	if _, err := s.userRepo.FindByUsername(ctx, req.Username); err == nil {
-		return nil, ErrUsernameTaken
-	}
-
-	if _, err := s.userRepo.FindByEmail(ctx, req.Email); err == nil {
-		return nil, ErrEmailTaken
-	}
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+// BootstrapAdmin creates the verified admin user unless any user holds the admin role, reporting whether it did.
+func (s *authService) BootstrapAdmin(ctx context.Context, emailAddr, password string) (bool, error) {
+	exists, err := s.userRoleRepo.HasRoleHolder(ctx, adminRoleCode)
 	if err != nil {
-		return nil, fmt.Errorf("failed to hash password: %w", err)
+		return false, fmt.Errorf("failed to look up admin role holders: %w", err)
+	}
+	if exists {
+		return false, nil
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return false, fmt.Errorf("failed to hash password: %w", err)
 	}
 
 	user := &models.User{
-		Username:     req.Username,
-		Email:        req.Email,
-		PasswordHash: ptrString(string(hash)),
+		Username:      adminUsername,
+		Email:         emailAddr,
+		PasswordHash:  string(hash),
+		EmailVerified: true,
 	}
 
-	if req.RoleCode != "" {
-		if s.deniedSelfAssignRoles[req.RoleCode] {
-			return nil, ErrRoleNotAllowed
+	if err := s.runInTx(ctx, func(r txRepos) error {
+		if err := r.user.Create(ctx, user); err != nil {
+			return fmt.Errorf("failed to create admin user: %w", err)
 		}
-		if _, err := s.userRepo.FindRoleByCode(ctx, req.RoleCode); err != nil {
-			return nil, ErrInvalidRoleCode
-		}
-	}
-
-	token, err := generateVerificationToken()
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate verification token: %w", err)
-	}
-
-	if err := s.runInTx(ctx, func(tx *gorm.DB) error {
-		userRepo := s.userRepo
-		verifyRepo := s.verifyRepo
-		userRoleRepo := s.userRoleRepo
-		if tx != nil {
-			userRepo = repository.NewUserRepository(tx)
-			verifyRepo = repository.NewVerificationTokenRepository(tx)
-			userRoleRepo = repository.NewUserRoleRepository(tx)
-		}
-
-		if err := userRepo.Create(ctx, user); err != nil {
-			return fmt.Errorf("failed to create user: %w", err)
-		}
-
-		if req.RoleCode != "" {
-			if err := userRoleRepo.AssignRole(ctx, user.ID, req.RoleCode); err != nil {
-				return fmt.Errorf("failed to assign role: %w", err)
-			}
-		}
-
-		vt := &models.VerificationToken{
-			UserID: user.ID,
-			Email:  user.Email,
-			Token:  models.HashToken(token),
-			Type:   models.TokenTypeEmailVerification,
-		}
-		if err := verifyRepo.Create(ctx, vt); err != nil {
-			return fmt.Errorf("failed to store verification token: %w", err)
+		if err := r.userRole.AssignRole(ctx, user.ID, adminRoleCode); err != nil {
+			return fmt.Errorf("failed to assign admin role: %w", err)
 		}
 		return nil
 	}); err != nil {
-		return nil, err
+		return false, err
 	}
 
-	return &RegisterResponse{
-		UserID:   user.ID,
-		Username: user.Username,
-		Email:    user.Email,
-	}, nil
+	return true, nil
 }
 
 func (s *authService) SendVerification(ctx context.Context, userID int64, emailFromClaims, origin string) error {
@@ -516,18 +436,11 @@ func (s *authService) VerifyEmail(ctx context.Context, token string) error {
 	}
 
 	user.EmailVerified = true
-	return s.runInTx(ctx, func(tx *gorm.DB) error {
-		userRepo := s.userRepo
-		verifyRepo := s.verifyRepo
-		if tx != nil {
-			userRepo = repository.NewUserRepository(tx)
-			verifyRepo = repository.NewVerificationTokenRepository(tx)
-		}
-
-		if err := userRepo.Update(ctx, user); err != nil {
+	return s.runInTx(ctx, func(r txRepos) error {
+		if err := r.user.Update(ctx, user); err != nil {
 			return fmt.Errorf("failed to update email verified status: %w", err)
 		}
-		if err := verifyRepo.MarkUsed(ctx, vt.ID); err != nil {
+		if err := r.verify.MarkUsed(ctx, vt.ID); err != nil {
 			if errors.Is(err, repository.ErrTokenAlreadyUsed) {
 				return ErrTokenNotFound
 			}
@@ -547,9 +460,6 @@ func (s *authService) UpdateProfile(ctx context.Context, userID int64, req Profi
 	}
 
 	emailChanged := req.Email != nil && *req.Email != user.Email
-	if emailChanged && user.PasswordHash == nil {
-		return nil, ErrOAuthUserCannotChangeEmail
-	}
 	if emailChanged {
 		existing, err := s.userRepo.FindByEmail(ctx, *req.Email)
 		if err == nil && existing != nil {
@@ -579,20 +489,13 @@ func (s *authService) UpdateProfile(ctx context.Context, userID int64, req Profi
 		user.DisplayName = req.DisplayName
 	}
 
-	if err := s.runInTx(ctx, func(tx *gorm.DB) error {
-		userRepo := s.userRepo
-		verifyRepo := s.verifyRepo
-		if tx != nil {
-			userRepo = repository.NewUserRepository(tx)
-			verifyRepo = repository.NewVerificationTokenRepository(tx)
-		}
-
-		if err := userRepo.Update(ctx, user); err != nil {
+	if err := s.runInTx(ctx, func(r txRepos) error {
+		if err := r.user.Update(ctx, user); err != nil {
 			return fmt.Errorf("failed to update profile: %w", err)
 		}
 
 		if emailChanged {
-			if err := verifyRepo.DeleteByUserID(ctx, userID); err != nil {
+			if err := r.verify.DeleteByUserID(ctx, userID); err != nil {
 				return fmt.Errorf("failed to delete old verification token: %w", err)
 			}
 			token, err := generateVerificationToken()
@@ -605,7 +508,7 @@ func (s *authService) UpdateProfile(ctx context.Context, userID int64, req Profi
 				Token:  models.HashToken(token),
 				Type:   models.TokenTypeEmailVerification,
 			}
-			if err := verifyRepo.Create(ctx, vt); err != nil {
+			if err := r.verify.Create(ctx, vt); err != nil {
 				return fmt.Errorf("failed to store verification token: %w", err)
 			}
 		}
@@ -623,12 +526,20 @@ func (s *authService) UpdateProfile(ctx context.Context, userID int64, req Profi
 	}, nil
 }
 
-func (s *authService) ChangePassword(ctx context.Context, userID int64, req ChangePasswordRequest) error {
-	if len([]byte(req.NewPassword)) < 8 {
+// checkPasswordLength enforces the 8-byte minimum and bcrypt's 72-byte input limit.
+func checkPasswordLength(password string) error {
+	if len(password) < 8 {
 		return errors.New("password must be at least 8 characters")
 	}
-	if len([]byte(req.NewPassword)) > 72 {
+	if len(password) > 72 {
 		return ErrPasswordTooLong
+	}
+	return nil
+}
+
+func (s *authService) ChangePassword(ctx context.Context, userID int64, req ChangePasswordRequest) error {
+	if err := checkPasswordLength(req.NewPassword); err != nil {
+		return err
 	}
 
 	user, err := s.userRepo.FindByID(ctx, userID)
@@ -639,10 +550,7 @@ func (s *authService) ChangePassword(ctx context.Context, userID int64, req Chan
 		return fmt.Errorf("failed to find user: %w", err)
 	}
 
-	if user.PasswordHash == nil {
-		return ErrPasswordMismatch
-	}
-	if err := bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(req.CurrentPassword)); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.CurrentPassword)); err != nil {
 		return ErrPasswordMismatch
 	}
 
@@ -651,7 +559,7 @@ func (s *authService) ChangePassword(ctx context.Context, userID int64, req Chan
 		return fmt.Errorf("failed to hash password: %w", err)
 	}
 
-	user.PasswordHash = ptrString(string(hash))
+	user.PasswordHash = string(hash)
 	if err := s.userRepo.Update(ctx, user); err != nil {
 		return fmt.Errorf("failed to update password: %w", err)
 	}
@@ -711,11 +619,8 @@ func (s *authService) ForgotPassword(ctx context.Context, emailAddr, origin stri
 }
 
 func (s *authService) ResetPassword(ctx context.Context, token, newPassword string) error {
-	if len([]byte(newPassword)) < 8 {
-		return errors.New("password must be at least 8 characters")
-	}
-	if len([]byte(newPassword)) > 72 {
-		return ErrPasswordTooLong
+	if err := checkPasswordLength(newPassword); err != nil {
+		return err
 	}
 
 	tokenHash := models.HashToken(token)
@@ -752,20 +657,13 @@ func (s *authService) ResetPassword(ctx context.Context, token, newPassword stri
 		return fmt.Errorf("failed to hash password: %w", err)
 	}
 
-	user.PasswordHash = ptrString(string(hash))
+	user.PasswordHash = string(hash)
 
-	if err := s.runInTx(ctx, func(tx *gorm.DB) error {
-		userRepo := s.userRepo
-		verifyRepo := s.verifyRepo
-		if tx != nil {
-			userRepo = repository.NewUserRepository(tx)
-			verifyRepo = repository.NewVerificationTokenRepository(tx)
-		}
-
-		if err := userRepo.Update(ctx, user); err != nil {
+	if err := s.runInTx(ctx, func(r txRepos) error {
+		if err := r.user.Update(ctx, user); err != nil {
 			return fmt.Errorf("failed to update password: %w", err)
 		}
-		if err := verifyRepo.MarkUsed(ctx, vt.ID); err != nil {
+		if err := r.verify.MarkUsed(ctx, vt.ID); err != nil {
 			if errors.Is(err, repository.ErrTokenAlreadyUsed) {
 				return ErrTokenNotFound
 			}
@@ -785,273 +683,31 @@ func (s *authService) ResetPassword(ctx context.Context, token, newPassword stri
 	return nil
 }
 
-func (s *authService) GoogleAuthURL(state string) (string, error) {
-	if s.googleOAuth == nil {
-		return "", ErrGoogleOAuthDisabled
-	}
-	return s.googleOAuth.AuthCodeURL(state, oauth2.AccessTypeOffline), nil
-}
-
-// oauthUsername generates a username from an email address, truncated to fit
-// the 50-char DB limit with a random suffix to avoid collisions.
-func oauthUsername(email string) string {
-	prefix := strings.SplitN(email, "@", 2)[0]
-	b := make([]byte, 4)
-	_, _ = rand.Read(b)
-	suffix := hex.EncodeToString(b) // 8 hex chars
-
-	// 50 max - 1 dash - 8 suffix = 41 max prefix
-	if len(prefix) > 41 {
-		prefix = prefix[:41]
-	}
-	return prefix + "-" + suffix
-}
-
-// googleUserInfo holds the response from Google's OIDC userinfo endpoint.
-type googleUserInfo struct {
-	ID            string `json:"sub"`
-	Email         string `json:"email"`
-	VerifiedEmail bool   `json:"email_verified"`
-	Name          string `json:"name"`
-}
-
-func (s *authService) fetchGoogleUser(ctx context.Context, code string) (*googleUserInfo, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	token, err := s.googleOAuth.Exchange(ctx, code)
-	if err != nil {
-		return nil, fmt.Errorf("failed to exchange oauth code: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://openidconnect.googleapis.com/v1/userinfo", nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create userinfo request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token.AccessToken)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch google userinfo: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("google userinfo returned status %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("failed to read google userinfo response: %w", err)
-	}
-
-	var info googleUserInfo
-	if err := json.Unmarshal(body, &info); err != nil {
-		return nil, fmt.Errorf("failed to parse google userinfo: %w", err)
-	}
-
-	if !info.VerifiedEmail {
-		return nil, fmt.Errorf("google email is not verified")
-	}
-
-	return &info, nil
-}
-
-func (s *authService) GoogleCallback(ctx context.Context, code string, rememberMe bool) (*LoginResponse, error) {
-	if s.googleOAuth == nil {
-		return nil, ErrGoogleOAuthDisabled
-	}
-
-	info, err := s.fetchGoogleUser(ctx, code)
-	if err != nil {
-		return nil, err
-	}
-
-	// Check if oauth account already linked
-	oauthAccount, err := s.oauthRepo.FindByProviderAndID(ctx, "google", info.ID)
-	if err == nil {
-		// Existing linked user — log in directly
-		return s.issueTokensForUser(ctx, oauthAccount.UserID, rememberMe)
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, fmt.Errorf("failed to look up oauth account: %w", err)
-	}
-
-	// Not linked — check if a verified user exists with the same email
-	existingUser, err := s.userRepo.FindByEmail(ctx, info.Email)
-	if err == nil && existingUser.EmailVerified {
-		// Link to existing verified user
-		if err := s.oauthRepo.Create(ctx, &models.OAuthAccount{
-			Provider:       "google",
-			ProviderUserID: info.ID,
-			UserID:         existingUser.ID,
-			Email:          info.Email,
-		}); err != nil {
-			return nil, fmt.Errorf("failed to link oauth account: %w", err)
-		}
-		return s.issueTokensForUser(ctx, existingUser.ID, rememberMe)
-	}
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, fmt.Errorf("failed to look up user by email: %w", err)
-	}
-
-	// New user — create account + oauth link + role atomically
-	var userID int64
-	if err := s.runInTx(ctx, func(tx *gorm.DB) error {
-		userRepo := s.userRepo
-		oauthRepo := s.oauthRepo
-		userRoleRepo := s.userRoleRepo
-		if tx != nil {
-			userRepo = repository.NewUserRepository(tx)
-			oauthRepo = repository.NewOAuthAccountRepository(tx)
-			userRoleRepo = repository.NewUserRoleRepository(tx)
-		}
-
-		user := &models.User{
-			Username:      oauthUsername(info.Email),
-			Email:         info.Email,
-			EmailVerified: true,
-		}
-		if err := userRepo.Create(ctx, user); err != nil {
-			return fmt.Errorf("failed to create user: %w", err)
-		}
-		userID = user.ID
-
-		if err := userRoleRepo.AssignRole(ctx, userID, "rpg-player"); err != nil {
-			return fmt.Errorf("failed to assign role: %w", err)
-		}
-
-		return oauthRepo.Create(ctx, &models.OAuthAccount{
-			Provider:       "google",
-			ProviderUserID: info.ID,
-			UserID:         user.ID,
-			Email:          info.Email,
-		})
-	}); err != nil {
-		// Concurrent request may have created the same oauth link — retry lookup
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			oauthAccount, retryErr := s.oauthRepo.FindByProviderAndID(ctx, "google", info.ID)
-			if retryErr != nil {
-				return nil, fmt.Errorf("failed to recover from duplicate: %w", err)
-			}
-			return s.issueTokensForUser(ctx, oauthAccount.UserID, rememberMe)
-		}
-		return nil, err
-	}
-
-	return s.issueTokensForUser(ctx, userID, rememberMe)
-}
-
-func (s *authService) issueTokensForUser(ctx context.Context, userID int64, rememberMe ...bool) (*LoginResponse, error) {
-	remember := len(rememberMe) > 0 && rememberMe[0]
-	user, err := s.userRepo.FindByID(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to find user: %w", err)
-	}
-
-	scopes, err := s.userRepo.GetUserScopes(ctx, user.ID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get user scopes: %w", err)
-	}
-
-	displayName := ""
+// signTokenPair signs the access and refresh tokens for user, returning the display name they carry.
+func (s *authService) signTokenPair(user *models.User, scopes map[string]string) (accessToken, refreshToken, displayName string, err error) {
 	if user.DisplayName != nil {
 		displayName = *user.DisplayName
 	}
 
-	accessToken, err := s.signToken(user.ID, user.Username, user.Email, user.EmailVerified, displayName, scopes, s.jwtService.GetAccessExpiry())
+	accessToken, err = s.signToken(user.ID, user.Username, user.Email, user.EmailVerified, displayName, scopes, s.jwtService.GetAccessExpiry())
 	if err != nil {
-		return nil, err
+		return "", "", "", err
 	}
 
-	refreshToken, err := s.signToken(user.ID, user.Username, user.Email, user.EmailVerified, displayName, scopes, s.jwtService.GetRefreshExpiry())
+	refreshToken, err = s.signToken(user.ID, user.Username, user.Email, user.EmailVerified, displayName, scopes, s.jwtService.GetRefreshExpiry())
 	if err != nil {
-		return nil, err
+		return "", "", "", err
 	}
 
-	refreshExpiry := s.jwtService.GetRefreshExpiry()
-	sessionID := uuid.New().String()
-
-	if _, err := s.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.Set(ctx, fmt.Sprintf(redisRefreshTokenPrefix, user.ID, sessionID), refreshToken, refreshExpiry)
-		rememberVal := "0"
-		if remember {
-			rememberVal = "1"
-		}
-		pipe.Set(ctx, fmt.Sprintf(redisRememberMePrefix, user.ID, sessionID), rememberVal, refreshExpiry)
-		return nil
-	}); err != nil {
-		return nil, fmt.Errorf("failed to store session: %w", err)
-	}
-
-	return &LoginResponse{
-		AccessToken:   accessToken,
-		RefreshToken:  refreshToken,
-		ExpiresIn:     int64(s.jwtService.GetAccessExpiry().Seconds()),
-		UserID:        user.ID,
-		Username:      user.Username,
-		Email:         user.Email,
-		EmailVerified: user.EmailVerified,
-		DisplayName:   displayName,
-		Scopes:        scopes,
-		RememberMe:    remember,
-		SessionID:     sessionID,
-	}, nil
+	return accessToken, refreshToken, displayName, nil
 }
 
-func (s *authService) HasPassword(ctx context.Context, userID int64) (bool, error) {
-	user, err := s.userRepo.FindByID(ctx, userID)
-	if err != nil {
-		return false, fmt.Errorf("failed to find user: %w", err)
+// rememberFlag is the value stored under a session's remember_me key.
+func rememberFlag(rememberMe bool) string {
+	if rememberMe {
+		return "1"
 	}
-	return user.PasswordHash != nil, nil
-}
-
-func (s *authService) GetLinkedProviders(ctx context.Context, userID int64) ([]string, error) {
-	accounts, err := s.oauthRepo.FindByUserID(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get linked providers: %w", err)
-	}
-	providers := make([]string, len(accounts))
-	for i, a := range accounts {
-		providers[i] = a.Provider
-	}
-	return providers, nil
-}
-
-func (s *authService) SetPassword(ctx context.Context, userID int64, newPassword string) error {
-	if len([]byte(newPassword)) < 8 {
-		return ErrPasswordTooShort
-	}
-	if len([]byte(newPassword)) > 72 {
-		return ErrPasswordTooLong
-	}
-
-	user, err := s.userRepo.FindByID(ctx, userID)
-	if err != nil {
-		return fmt.Errorf("failed to find user: %w", err)
-	}
-
-	if user.PasswordHash != nil {
-		return ErrPasswordAlreadySet
-	}
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
-	if err != nil {
-		return fmt.Errorf("failed to hash password: %w", err)
-	}
-
-	user.PasswordHash = ptrString(string(hash))
-	if err := s.userRepo.Update(ctx, user); err != nil {
-		return fmt.Errorf("failed to update password: %w", err)
-	}
-
-	if err := s.invalidateAllSessions(ctx, userID); err != nil {
-		return fmt.Errorf("failed to invalidate sessions: %w", err)
-	}
-
-	return nil
+	return "0"
 }
 
 // signToken creates a JWT with email fields populated. Uses golang-jwt directly

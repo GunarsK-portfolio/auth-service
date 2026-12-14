@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
 	"strconv"
@@ -89,7 +90,6 @@ func main() {
 	// Initialize repositories
 	userRepo := repository.NewUserRepository(db)
 	verifyRepo := repository.NewVerificationTokenRepository(db)
-	oauthRepo := repository.NewOAuthAccountRepository(db)
 	userRoleRepo := repository.NewUserRoleRepository(db)
 	actionLogRepo := commonrepo.NewActionLogRepository(db)
 
@@ -101,35 +101,44 @@ func main() {
 		log.Fatal("Failed to create JWT service:", err)
 	}
 
-	// Initialize RabbitMQ publisher for email delivery
-	publisher, err := queue.NewRabbitMQPublisher(cfg.RabbitMQConfig)
+	// Initialize SQS publisher for email delivery
+	publisher, err := queue.NewSQSPublisher(context.Background(), cfg.SQSConfig)
 	if err != nil {
-		appLogger.Error("Failed to connect to RabbitMQ", "error", err)
-		log.Fatal("Failed to connect to RabbitMQ:", err)
+		appLogger.Error("Failed to create SQS publisher", "error", err)
+		log.Fatal("Failed to create SQS publisher:", err)
 	}
 	defer func() {
 		if closeErr := publisher.Close(); closeErr != nil {
-			appLogger.Error("Failed to close RabbitMQ publisher", "error", closeErr)
+			appLogger.Error("Failed to close SQS publisher", "error", closeErr)
 		}
 	}()
-	appLogger.Info("RabbitMQ connection established")
-	healthAgg.Register(health.NewRabbitMQChecker(publisher.Connection()))
+	appLogger.Info("Email queue initialized", "queue", cfg.QueueURL)
 
 	emailClient := email.NewClient(db, publisher)
 
 	//nolint:staticcheck // Embedded field name required for clarity
 	authService := service.NewAuthService(
-		db, userRepo, verifyRepo, oauthRepo, userRoleRepo, jwtService, cfg.JWTConfig.Secret,
-		redisClient, emailClient, appLogger, cfg.DeniedSelfAssignRoles,
+		db, userRepo, verifyRepo, userRoleRepo, jwtService, cfg.JWTConfig.Secret,
+		redisClient, emailClient, appLogger,
 		cfg.VerifyRateLimitMax, cfg.VerifyRateLimitWindow,
-		cfg.GoogleOAuth,
 	)
+
+	if cfg.AdminBootstrap != nil {
+		created, err := authService.BootstrapAdmin(context.Background(), cfg.AdminBootstrap.Email, cfg.AdminBootstrap.Password)
+		if err != nil {
+			appLogger.Error("Failed to bootstrap admin user", "error", err)
+			log.Fatal("Failed to bootstrap admin user:", err)
+		}
+		if created {
+			appLogger.Info("Admin user created")
+		}
+	}
 
 	// Initialize cookie helper
 	cookieHelper := handlers.NewCookieHelper(cfg.CookieConfig)
 
 	// Initialize handlers
-	authHandler := handlers.NewAuthHandler(authService, actionLogRepo, cookieHelper, jwtService, redisClient, cfg.AllowedOrigins, cfg.VerifyRateLimitMax, cfg.VerifyRateLimitWindow.String())
+	authHandler := handlers.NewAuthHandler(authService, actionLogRepo, cookieHelper, jwtService, cfg.AllowedOrigins, cfg.VerifyRateLimitMax, cfg.VerifyRateLimitWindow.String())
 
 	// Setup router with custom middleware
 	router := gin.New()
@@ -141,17 +150,11 @@ func main() {
 	router.Use(metricsCollector.Middleware())   // Prometheus metrics collection
 
 	// Setup routes
-	routes.Setup(router, authHandler, cfg, metricsCollector, healthAgg)
+	routes.Setup(router, authHandler, cfg, healthAgg)
 
-	// Start server with graceful shutdown
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8084"
-	}
+	appLogger.Info("Auth service ready", "port", cfg.ServiceConfig.Port, "environment", os.Getenv("ENVIRONMENT"))
 
-	appLogger.Info("Auth service ready", "port", port, "environment", os.Getenv("ENVIRONMENT"))
-
-	serverCfg := server.DefaultConfig(port)
+	serverCfg := server.DefaultConfig(strconv.Itoa(cfg.ServiceConfig.Port))
 	if err := server.Run(router, serverCfg, appLogger); err != nil {
 		appLogger.Error("Server error", "error", err)
 		log.Fatal("Server error:", err)

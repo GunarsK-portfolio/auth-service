@@ -3,15 +3,12 @@ package config
 
 import (
 	"log/slog"
-	"net/url"
 	"os"
-	"strconv"
-	"strings"
 	"time"
 
+	"github.com/go-playground/validator/v10"
+
 	common "github.com/GunarsK-portfolio/portfolio-common/config"
-	"golang.org/x/oauth2"
-	"golang.org/x/oauth2/google"
 )
 
 // Config holds all configuration for the auth service.
@@ -21,11 +18,16 @@ type Config struct {
 	common.RedisConfig
 	common.JWTConfig
 	common.CookieConfig
-	common.RabbitMQConfig
-	DeniedSelfAssignRoles []string
+	common.SQSConfig
 	VerifyRateLimitMax    int64
 	VerifyRateLimitWindow time.Duration
-	GoogleOAuth           *oauth2.Config
+	AdminBootstrap        *AdminBootstrap
+}
+
+// AdminBootstrap holds the credentials the admin user is created with when none exists.
+type AdminBootstrap struct {
+	Email    string
+	Password string
 }
 
 // Load reads configuration from environment variables.
@@ -36,30 +38,10 @@ func Load() *Config {
 		RedisConfig:           common.NewRedisConfig(),
 		JWTConfig:             common.NewJWTConfig(),
 		CookieConfig:          common.NewCookieConfig(),
-		RabbitMQConfig:        common.NewRabbitMQConfig(),
-		DeniedSelfAssignRoles: parseDeniedRoles(),
+		SQSConfig:             common.NewSQSConfig(),
 		VerifyRateLimitMax:    parseIntOrDefault("VERIFY_RATE_LIMIT_MAX", 3),
 		VerifyRateLimitWindow: parseDurationOrDefault("VERIFY_RATE_LIMIT_WINDOW", time.Hour),
-	}
-
-	if clientID := os.Getenv("GOOGLE_CLIENT_ID"); clientID != "" {
-		clientSecret := os.Getenv("GOOGLE_CLIENT_SECRET")
-		redirectURL := os.Getenv("GOOGLE_REDIRECT_URL")
-
-		if clientSecret == "" || redirectURL == "" {
-			panic("GOOGLE_CLIENT_ID is set but GOOGLE_CLIENT_SECRET or GOOGLE_REDIRECT_URL is missing")
-		}
-		if u, err := url.Parse(redirectURL); err != nil || u.Scheme == "" || u.Host == "" {
-			panic("GOOGLE_REDIRECT_URL is not a valid URL: " + redirectURL)
-		}
-
-		cfg.GoogleOAuth = &oauth2.Config{
-			ClientID:     clientID,
-			ClientSecret: clientSecret,
-			RedirectURL:  redirectURL,
-			Scopes:       []string{"openid", "email", "profile"},
-			Endpoint:     google.Endpoint,
-		}
+		AdminBootstrap:        loadAdminBootstrap(),
 	}
 
 	// Defense-in-depth: Explicitly verify JWT secret is configured
@@ -71,52 +53,41 @@ func Load() *Config {
 	return cfg
 }
 
-func parseDeniedRoles() []string {
-	val := os.Getenv("DENIED_SELF_ASSIGN_ROLES")
-	if strings.TrimSpace(val) == "" {
-		defaults := []string{"admin", "rpg-admin"}
-		slog.Info("DENIED_SELF_ASSIGN_ROLES not set, using defaults", "roles", defaults)
-		return defaults
+// loadAdminBootstrap reads ADMIN_BOOTSTRAP_EMAIL and ADMIN_BOOTSTRAP_PASSWORD; nil when both are unset.
+func loadAdminBootstrap() *AdminBootstrap {
+	email := os.Getenv("ADMIN_BOOTSTRAP_EMAIL")
+	password := os.Getenv("ADMIN_BOOTSTRAP_PASSWORD")
+
+	if email == "" && password == "" {
+		return nil
 	}
-	var roles []string
-	for _, r := range strings.Split(val, ",") {
-		if trimmed := strings.TrimSpace(r); trimmed != "" {
-			roles = append(roles, trimmed)
-		}
+	if email == "" || password == "" {
+		panic("ADMIN_BOOTSTRAP_EMAIL and ADMIN_BOOTSTRAP_PASSWORD must be set together")
 	}
-	return roles
+	// Same rule as the profile endpoint's email binding; the column is VARCHAR(100).
+	if err := validator.New().Var(email, "email,max=100"); err != nil {
+		panic("ADMIN_BOOTSTRAP_EMAIL must be a valid email of at most 100 characters")
+	}
+	// bcrypt reads at most 72 bytes; the minimum matches change-password's.
+	if n := len(password); n < 8 || n > 72 {
+		panic("ADMIN_BOOTSTRAP_PASSWORD must be 8 to 72 bytes")
+	}
+
+	return &AdminBootstrap{Email: email, Password: password}
 }
 
 func parseIntOrDefault(key string, defaultVal int64) int64 {
-	val := os.Getenv(key)
-	if val == "" {
-		return defaultVal
+	if n := common.GetEnvInt64(key, defaultVal); n > 0 {
+		return n
 	}
-	n, err := strconv.ParseInt(val, 10, 64)
-	if err != nil {
-		slog.Warn("Invalid integer for env var, using default", "key", key, "default", defaultVal)
-		return defaultVal
-	}
-	if n <= 0 {
-		slog.Warn("Non-positive integer for env var, using default", "key", key, "default", defaultVal)
-		return defaultVal
-	}
-	return n
+	slog.Warn("Non-positive integer for env var, using default", "key", key, "default", defaultVal)
+	return defaultVal
 }
 
 func parseDurationOrDefault(key string, defaultVal time.Duration) time.Duration {
-	val := os.Getenv(key)
-	if val == "" {
-		return defaultVal
+	if d := common.GetEnvDuration(key, defaultVal); d > 0 {
+		return d
 	}
-	d, err := time.ParseDuration(val)
-	if err != nil {
-		slog.Warn("Invalid duration for env var, using default", "key", key, "default", defaultVal)
-		return defaultVal
-	}
-	if d <= 0 {
-		slog.Warn("Non-positive duration for env var, using default", "key", key, "default", defaultVal)
-		return defaultVal
-	}
-	return d
+	slog.Warn("Non-positive duration for env var, using default", "key", key, "default", defaultVal)
+	return defaultVal
 }

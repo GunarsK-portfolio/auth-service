@@ -65,38 +65,6 @@ definitions:
         minLength: 3
         type: string
     type: object
-  handlers.RegisterRequest:
-    properties:
-      email:
-        format: email
-        maxLength: 100
-        type: string
-      password:
-        maxLength: 72
-        minLength: 8
-        type: string
-      role_code:
-        description: 'Any valid role not in denied list (default: admin, rpg-admin)'
-        example: read-only
-        type: string
-      username:
-        maxLength: 50
-        minLength: 3
-        type: string
-    required:
-    - email
-    - password
-    - username
-    type: object
-  handlers.RegisterResponse:
-    properties:
-      email:
-        type: string
-      user_id:
-        type: integer
-      username:
-        type: string
-    type: object
   handlers.ResetPasswordRequest:
     properties:
       new_password:
@@ -375,52 +343,6 @@ paths:
               type: string
             type: object
       summary: Refresh access token
-      tags:
-      - auth
-  /auth/register:
-    post:
-      consumes:
-      - application/json
-      description: Register a new user account
-      parameters:
-      - description: Registration data
-        in: body
-        name: request
-        required: true
-        schema:
-          $ref: '#/definitions/handlers.RegisterRequest'
-      produces:
-      - application/json
-      responses:
-        "201":
-          description: Created
-          schema:
-            $ref: '#/definitions/handlers.RegisterResponse'
-        "400":
-          description: Bad Request
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-        "403":
-          description: Forbidden
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-        "409":
-          description: Conflict
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-        "500":
-          description: Internal Server Error
-          schema:
-            additionalProperties:
-              type: string
-            type: object
-      summary: User registration
       tags:
       - auth
   /auth/reset-password:

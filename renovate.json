@@ -65,6 +65,11 @@
       "allowedVersions": "<19"
     },
     {
+      "description": "LocalStack stays on 4.14: later images need an account auth token",
+      "matchPackageNames": ["localstack/localstack"],
+      "enabled": false
+    },
+    {
       "description": "gin-swagger v1.6.1 serves only swaggo/files v1's webdav handler; v2 exports an fs.FS it cannot take",
       "matchPackageNames": ["github.com/swaggo/files"],
       "matchUpdateTypes": ["major"],

@@ -1,4 +1,4 @@
-// Package email publishes emails via RabbitMQ for async delivery.
+// Package email publishes emails via SQS for async delivery.
 package email
 
 import (
@@ -18,7 +18,7 @@ type Sender interface {
 }
 
 // Client renders email templates, persists them to the database,
-// and publishes an event to RabbitMQ for the messaging-service worker.
+// and publishes an event to SQS for the messaging-service worker.
 type Client struct {
 	db        *gorm.DB
 	publisher queue.Publisher

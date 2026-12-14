@@ -27,20 +27,13 @@ type mockAuthService struct {
 	loginFunc                   func(ctx context.Context, identifier, password string, rememberMe bool) (*service.LoginResponse, error)
 	logoutFunc                  func(ctx context.Context, token, sessionID string) error
 	refreshTokenFunc            func(ctx context.Context, refreshToken, sessionID string) (*service.LoginResponse, error)
-	validateTokenFunc           func(token string) (int64, error)
 	validateTokenWithClaimsFunc func(token string) (int64, *jwt.Claims, error)
-	registerFunc                func(ctx context.Context, req service.RegisterRequest) (*service.RegisterResponse, error)
 	sendVerificationFunc        func(ctx context.Context, userID int64, emailFromClaims, origin string) error
 	verifyEmailFunc             func(ctx context.Context, token string) error
 	updateProfileFunc           func(ctx context.Context, userID int64, req service.ProfileUpdateRequest) (*service.ProfileResponse, error)
 	changePasswordFunc          func(ctx context.Context, userID int64, req service.ChangePasswordRequest) error
 	forgotPasswordFunc          func(ctx context.Context, email, origin string) error
 	resetPasswordFunc           func(ctx context.Context, token, newPassword string) error
-	googleAuthURLFunc           func(state string) (string, error)
-	googleCallbackFunc          func(ctx context.Context, code string, rememberMe bool) (*service.LoginResponse, error)
-	hasPasswordFunc             func(ctx context.Context, userID int64) (bool, error)
-	getLinkedProvidersFunc      func(ctx context.Context, userID int64) ([]string, error)
-	setPasswordFunc             func(ctx context.Context, userID int64, newPassword string) error
 }
 
 func (m *mockAuthService) ForgotPassword(ctx context.Context, email, origin string) error {
@@ -78,25 +71,11 @@ func (m *mockAuthService) RefreshToken(ctx context.Context, refreshToken, sessio
 	return nil, errors.New("not implemented")
 }
 
-func (m *mockAuthService) ValidateToken(token string) (int64, error) {
-	if m.validateTokenFunc != nil {
-		return m.validateTokenFunc(token)
-	}
-	return 0, errors.New("not implemented")
-}
-
 func (m *mockAuthService) ValidateTokenWithClaims(token string) (int64, *jwt.Claims, error) {
 	if m.validateTokenWithClaimsFunc != nil {
 		return m.validateTokenWithClaimsFunc(token)
 	}
 	return 0, nil, errors.New("not implemented")
-}
-
-func (m *mockAuthService) Register(ctx context.Context, req service.RegisterRequest) (*service.RegisterResponse, error) {
-	if m.registerFunc != nil {
-		return m.registerFunc(ctx, req)
-	}
-	return nil, errors.New("not implemented")
 }
 
 func (m *mockAuthService) SendVerification(ctx context.Context, userID int64, emailFromClaims, origin string) error {
@@ -127,39 +106,8 @@ func (m *mockAuthService) ChangePassword(ctx context.Context, userID int64, req 
 	return errors.New("not implemented")
 }
 
-func (m *mockAuthService) GoogleAuthURL(state string) (string, error) {
-	if m.googleAuthURLFunc != nil {
-		return m.googleAuthURLFunc(state)
-	}
-	return "", errors.New("not implemented")
-}
-
-func (m *mockAuthService) GoogleCallback(ctx context.Context, code string, rememberMe bool) (*service.LoginResponse, error) {
-	if m.googleCallbackFunc != nil {
-		return m.googleCallbackFunc(ctx, code, rememberMe)
-	}
-	return nil, errors.New("not implemented")
-}
-
-func (m *mockAuthService) HasPassword(ctx context.Context, userID int64) (bool, error) {
-	if m.hasPasswordFunc != nil {
-		return m.hasPasswordFunc(ctx, userID)
-	}
+func (m *mockAuthService) BootstrapAdmin(ctx context.Context, email, password string) (bool, error) {
 	return false, errors.New("not implemented")
-}
-
-func (m *mockAuthService) GetLinkedProviders(ctx context.Context, userID int64) ([]string, error) {
-	if m.getLinkedProvidersFunc != nil {
-		return m.getLinkedProvidersFunc(ctx, userID)
-	}
-	return nil, errors.New("not implemented")
-}
-
-func (m *mockAuthService) SetPassword(ctx context.Context, userID int64, newPassword string) error {
-	if m.setPasswordFunc != nil {
-		return m.setPasswordFunc(ctx, userID, newPassword)
-	}
-	return errors.New("not implemented")
 }
 
 type mockJWTService struct {
@@ -258,7 +206,7 @@ func setupTestHandler(mockService *mockAuthService) *AuthHandler {
 		refreshExpiry: 7 * 24 * time.Hour,
 	}
 	actionLogRepo := &mockActionLogRepository{}
-	return NewAuthHandler(mockService, actionLogRepo, cookieHelper, jwtService, nil, []string{"https://localhost:8543", "https://localhost:8443"}, 3, "1h0m0s")
+	return NewAuthHandler(mockService, actionLogRepo, cookieHelper, jwtService, []string{"https://localhost:8543", "https://localhost:8443"}, 3, "1h0m0s")
 }
 
 func createTestContext(method, path string, body interface{}) (*httptest.ResponseRecorder, *gin.Context) {
@@ -453,7 +401,7 @@ func TestLogin_ReturnsScopesFromToken(t *testing.T) {
 		scopes: map[string]string{"profile": "edit", "projects": "delete"},
 	}
 	actionLogRepo := &mockActionLogRepository{}
-	handler := NewAuthHandler(mockService, actionLogRepo, cookieHelper, jwtService, nil, []string{"https://localhost:8543"}, 3, "1h0m0s")
+	handler := NewAuthHandler(mockService, actionLogRepo, cookieHelper, jwtService, []string{"https://localhost:8543"}, 3, "1h0m0s")
 
 	w, c := createTestContext("POST", "/api/v1/auth/login", LoginRequest{
 		Identifier: "admin",
@@ -1412,7 +1360,7 @@ func TestNewAuthHandler(t *testing.T) {
 	cookieHelper := NewCookieHelper(common.CookieConfig{})
 	jwtService := &mockJWTService{}
 
-	handler := NewAuthHandler(mockService, nil, cookieHelper, jwtService, nil, []string{"https://localhost:8543"}, 3, "1h0m0s")
+	handler := NewAuthHandler(mockService, nil, cookieHelper, jwtService, []string{"https://localhost:8543"}, 3, "1h0m0s")
 
 	if handler == nil {
 		t.Fatal("NewAuthHandler returned nil")
@@ -1631,336 +1579,6 @@ func TestExtractToken_RequiresBearerScheme(t *testing.T) {
 				t.Errorf("extractToken() = %q, want %q", got, tt.want)
 			}
 		})
-	}
-}
-
-// =============================================================================
-// Register Handler Tests
-// =============================================================================
-
-func TestRegister_Handler_Success(t *testing.T) {
-	mockService := &mockAuthService{
-		registerFunc: func(ctx context.Context, req service.RegisterRequest) (*service.RegisterResponse, error) {
-			return &service.RegisterResponse{
-				UserID:   3,
-				Username: req.Username,
-				Email:    req.Email,
-			}, nil
-		},
-	}
-
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username": "newuser",
-		"email":    "new@example.com",
-		"password": "password123",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusCreated {
-		t.Errorf("expected status %d, got %d", http.StatusCreated, w.Code)
-	}
-
-	var response RegisterResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
-		t.Fatalf("failed to parse response: %v", err)
-	}
-
-	if response.UserID != 3 {
-		t.Errorf("expected UserID=3, got %d", response.UserID)
-	}
-	if response.Username != "newuser" {
-		t.Errorf("expected Username=newuser, got %s", response.Username)
-	}
-	if response.Email != "new@example.com" {
-		t.Errorf("expected Email=new@example.com, got %s", response.Email)
-	}
-}
-
-func TestRegister_Handler_UsernameTaken(t *testing.T) {
-	mockService := &mockAuthService{
-		registerFunc: func(ctx context.Context, req service.RegisterRequest) (*service.RegisterResponse, error) {
-			return nil, service.ErrUsernameTaken
-		},
-	}
-
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username": "existing",
-		"email":    "new@example.com",
-		"password": "password123",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusConflict {
-		t.Errorf("expected status %d, got %d", http.StatusConflict, w.Code)
-	}
-
-	body := w.Body.String()
-	if !strings.Contains(body, "username or email already in use") {
-		t.Errorf("expected 'username or email already in use' in body, got %s", body)
-	}
-}
-
-func TestRegister_Handler_EmailTaken(t *testing.T) {
-	mockService := &mockAuthService{
-		registerFunc: func(ctx context.Context, req service.RegisterRequest) (*service.RegisterResponse, error) {
-			return nil, service.ErrEmailTaken
-		},
-	}
-
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username": "newuser",
-		"email":    "taken@example.com",
-		"password": "password123",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusConflict {
-		t.Errorf("expected status %d, got %d", http.StatusConflict, w.Code)
-	}
-
-	body := w.Body.String()
-	if !strings.Contains(body, "username or email already in use") {
-		t.Errorf("expected 'username or email already in use' in body, got %s", body)
-	}
-}
-
-func TestRegister_Handler_InvalidRoleCode(t *testing.T) {
-	mockService := &mockAuthService{
-		registerFunc: func(ctx context.Context, req service.RegisterRequest) (*service.RegisterResponse, error) {
-			return nil, service.ErrInvalidRoleCode
-		},
-	}
-
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username":  "newuser",
-		"email":     "new@example.com",
-		"password":  "password123",
-		"role_code": "nonexistent",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, w.Code)
-	}
-}
-
-func TestRegister_Handler_RoleNotAllowed(t *testing.T) {
-	mockService := &mockAuthService{
-		registerFunc: func(ctx context.Context, req service.RegisterRequest) (*service.RegisterResponse, error) {
-			return nil, service.ErrRoleNotAllowed
-		},
-	}
-
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username":  "newuser",
-		"email":     "new@example.com",
-		"password":  "password123",
-		"role_code": "admin",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusForbidden {
-		t.Errorf("expected status %d, got %d", http.StatusForbidden, w.Code)
-	}
-
-	body := w.Body.String()
-	if !strings.Contains(body, "role not allowed for self-registration") {
-		t.Errorf("expected 'role not allowed for self-registration' in body, got %s", body)
-	}
-}
-
-func TestRegister_Handler_MissingUsername(t *testing.T) {
-	mockService := &mockAuthService{}
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"email":    "new@example.com",
-		"password": "password123",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, w.Code)
-	}
-}
-
-func TestRegister_Handler_MissingEmail(t *testing.T) {
-	mockService := &mockAuthService{}
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username": "newuser",
-		"password": "password123",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, w.Code)
-	}
-}
-
-func TestRegister_Handler_MissingPassword(t *testing.T) {
-	mockService := &mockAuthService{}
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username": "newuser",
-		"email":    "new@example.com",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, w.Code)
-	}
-}
-
-func TestRegister_Handler_InvalidEmail(t *testing.T) {
-	mockService := &mockAuthService{}
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username": "newuser",
-		"email":    "not-an-email",
-		"password": "password123",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, w.Code)
-	}
-}
-
-func TestRegister_Handler_PasswordTooShort(t *testing.T) {
-	mockService := &mockAuthService{}
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username": "newuser",
-		"email":    "new@example.com",
-		"password": "short",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, w.Code)
-	}
-}
-
-func TestRegister_Handler_UsernameTooLong(t *testing.T) {
-	mockService := &mockAuthService{}
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username": "this_username_is_way_too_long_and_exceeds_the_fifty_character_limit_set_by_the_database",
-		"email":    "new@example.com",
-		"password": "password123",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, w.Code)
-	}
-}
-
-func TestRegister_Handler_UsernameTooShort(t *testing.T) {
-	mockService := &mockAuthService{}
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username": "ab",
-		"email":    "new@example.com",
-		"password": "password123",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, w.Code)
-	}
-}
-
-func TestRegister_Handler_PasswordTooLong(t *testing.T) {
-	mockService := &mockAuthService{}
-	handler := setupTestHandler(mockService)
-	longPassword := strings.Repeat("a", 73)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username": "newuser",
-		"email":    "new@example.com",
-		"password": longPassword,
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, w.Code)
-	}
-}
-
-func TestRegister_Handler_PasswordTooLongBytes(t *testing.T) {
-	mockService := &mockAuthService{
-		registerFunc: func(ctx context.Context, req service.RegisterRequest) (*service.RegisterResponse, error) {
-			return nil, service.ErrPasswordTooLong
-		},
-	}
-	handler := setupTestHandler(mockService)
-	// 25 3-byte UTF-8 chars = 75 bytes but only 25 chars (passes binding max=72 char check)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username": "newuser",
-		"email":    "new@example.com",
-		"password": strings.Repeat("\u00e9\u00e9\u00e9", 25)[:25],
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, w.Code)
-	}
-}
-
-func TestRegister_Handler_InvalidJSON(t *testing.T) {
-	mockService := &mockAuthService{}
-	handler := setupTestHandler(mockService)
-
-	gin.SetMode(gin.TestMode)
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("POST", "/api/v1/auth/register", bytes.NewReader([]byte("invalid json")))
-	c.Request.Header.Set("Content-Type", "application/json")
-
-	handler.Register(c)
-
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected status %d, got %d", http.StatusBadRequest, w.Code)
-	}
-}
-
-func TestRegister_Handler_ServiceError(t *testing.T) {
-	mockService := &mockAuthService{
-		registerFunc: func(ctx context.Context, req service.RegisterRequest) (*service.RegisterResponse, error) {
-			return nil, errors.New("internal error")
-		},
-	}
-
-	handler := setupTestHandler(mockService)
-	w, c := createTestContext("POST", "/api/v1/auth/register", map[string]string{
-		"username": "newuser",
-		"email":    "new@example.com",
-		"password": "password123",
-	})
-
-	handler.Register(c)
-
-	if w.Code != http.StatusInternalServerError {
-		t.Errorf("expected status %d, got %d", http.StatusInternalServerError, w.Code)
 	}
 }
 

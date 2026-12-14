@@ -37,38 +37,6 @@ type mockUserRepository struct {
 	createFunc                func(ctx context.Context, user *models.User) error
 	updateFunc                func(ctx context.Context, user *models.User) error
 	getUserScopesFunc         func(ctx context.Context, userID int64) (map[string]string, error)
-	findRoleByCodeFunc        func(ctx context.Context, code string) (*models.Role, error)
-}
-
-// =============================================================================
-// Mock OAuthAccountRepository
-// =============================================================================
-
-type mockOAuthRepo struct {
-	findByProviderAndIDFunc func(ctx context.Context, provider, providerUserID string) (*models.OAuthAccount, error)
-	findByUserIDFunc        func(ctx context.Context, userID int64) ([]models.OAuthAccount, error)
-	createFunc              func(ctx context.Context, account *models.OAuthAccount) error
-}
-
-func (m *mockOAuthRepo) FindByProviderAndID(ctx context.Context, provider, providerUserID string) (*models.OAuthAccount, error) {
-	if m.findByProviderAndIDFunc != nil {
-		return m.findByProviderAndIDFunc(ctx, provider, providerUserID)
-	}
-	return nil, gorm.ErrRecordNotFound
-}
-
-func (m *mockOAuthRepo) FindByUserID(ctx context.Context, userID int64) ([]models.OAuthAccount, error) {
-	if m.findByUserIDFunc != nil {
-		return m.findByUserIDFunc(ctx, userID)
-	}
-	return nil, nil
-}
-
-func (m *mockOAuthRepo) Create(ctx context.Context, account *models.OAuthAccount) error {
-	if m.createFunc != nil {
-		return m.createFunc(ctx, account)
-	}
-	return nil
 }
 
 // =============================================================================
@@ -76,7 +44,8 @@ func (m *mockOAuthRepo) Create(ctx context.Context, account *models.OAuthAccount
 // =============================================================================
 
 type mockUserRoleRepo struct {
-	assignRoleFunc func(ctx context.Context, userID int64, roleCode string) error
+	assignRoleFunc    func(ctx context.Context, userID int64, roleCode string) error
+	hasRoleHolderFunc func(ctx context.Context, roleCode string) (bool, error)
 }
 
 func (m *mockUserRoleRepo) AssignRole(ctx context.Context, userID int64, roleCode string) error {
@@ -84,6 +53,13 @@ func (m *mockUserRoleRepo) AssignRole(ctx context.Context, userID int64, roleCod
 		return m.assignRoleFunc(ctx, userID, roleCode)
 	}
 	return nil
+}
+
+func (m *mockUserRoleRepo) HasRoleHolder(ctx context.Context, roleCode string) (bool, error) {
+	if m.hasRoleHolderFunc != nil {
+		return m.hasRoleHolderFunc(ctx, roleCode)
+	}
+	return false, nil
 }
 
 // =============================================================================
@@ -207,13 +183,6 @@ func (m *mockUserRepository) GetUserScopes(ctx context.Context, userID int64) (m
 	return nil, nil
 }
 
-func (m *mockUserRepository) FindRoleByCode(ctx context.Context, code string) (*models.Role, error) {
-	if m.findRoleByCodeFunc != nil {
-		return m.findRoleByCodeFunc(ctx, code)
-	}
-	return nil, errors.New("not implemented")
-}
-
 // =============================================================================
 // Test Helpers
 // =============================================================================
@@ -261,9 +230,8 @@ func setupTestAuthService(t *testing.T) (*authService, *miniredis.Miniredis, *mo
 	mockUserRole := &mockUserRoleRepo{}
 
 	svc := NewAuthService(
-		nil, mockRepo, mockVerify, nil, mockUserRole, jwtService, testSecret,
-		redisClient, nil, slog.Default(), []string{"admin", "rpg-admin"}, 3, time.Hour,
-		nil,
+		nil, mockRepo, mockVerify, mockUserRole, jwtService, testSecret,
+		redisClient, nil, slog.Default(), 3, time.Hour,
 	).(*authService)
 	return svc, mr, mockRepo, mockVerify
 }
@@ -289,22 +257,11 @@ func TestNewAuthService(t *testing.T) {
 	mockRepo := &mockUserRepository{}
 	mockVerify := &mockVerifyRepo{}
 
-	svc := NewAuthService(nil, mockRepo, mockVerify, nil, nil, jwtService, testSecret, redisClient, nil, slog.Default(), []string{"admin"}, 3, time.Hour, nil)
+	svc := NewAuthService(nil, mockRepo, mockVerify, nil, jwtService, testSecret, redisClient, nil, slog.Default(), 3, time.Hour)
 
 	if svc == nil {
 		t.Error("NewAuthService() should return non-nil service")
 	}
-}
-
-func TestAuthServiceInterfaceCompliance(t *testing.T) {
-	redisClient, mr := setupTestRedis(t)
-	defer mr.Close()
-
-	jwtService, _ := jwt.NewService(testSecret, testAccessExpiry, testRefreshExpiry)
-	mockRepo := &mockUserRepository{}
-	mockVerify := &mockVerifyRepo{}
-
-	var _ = NewAuthService(nil, mockRepo, mockVerify, nil, nil, jwtService, testSecret, redisClient, nil, slog.Default(), []string{"admin"}, 3, time.Hour, nil)
 }
 
 // =============================================================================
@@ -322,7 +279,7 @@ func TestLogin_Success(t *testing.T) {
 			ID:           1,
 			Username:     "testuser",
 			Email:        "test@example.com",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -384,7 +341,7 @@ func TestLogin_WrongPassword(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -420,7 +377,7 @@ func TestLogin_EmptyCredentials(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     identifier,
-			PasswordHash: ptrString(hashPassword(t, "password")),
+			PasswordHash: hashPassword(t, "password"),
 		}, nil
 	}
 
@@ -443,7 +400,7 @@ func TestLogin_RedisFailure(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -471,7 +428,7 @@ func TestLogin_ContextCancellation(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: ptrString(hashPassword(t, "password")),
+			PasswordHash: hashPassword(t, "password"),
 		}, nil
 	}
 
@@ -496,7 +453,7 @@ func TestLogin_RememberMe_StoresInRedis(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -530,7 +487,7 @@ func TestLogin_NoRememberMe_StoresFalseInRedis(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -563,7 +520,7 @@ func TestRefreshToken_PreservesRememberMe(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -609,7 +566,7 @@ func TestRefreshToken_RememberMeFalsePreserved(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -642,7 +599,7 @@ func TestRefreshToken_RememberMeDefaultsFalseOnMiss(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -677,7 +634,7 @@ func TestLogout_CleansUpRememberMe(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -730,7 +687,7 @@ func TestLogin_WithScopes(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -773,7 +730,7 @@ func TestLogin_WithNilScopes(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -806,7 +763,7 @@ func TestLogin_GetUserScopesError(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -835,7 +792,7 @@ func TestRefreshToken_PreservesScopes(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -889,7 +846,7 @@ func TestRefreshToken_ScopesRefreshedFromDB(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -949,7 +906,7 @@ func TestLogout_Success(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -997,7 +954,7 @@ func TestLogout_ExpiredToken(t *testing.T) {
 	shortExpiry := 1 * time.Second
 	jwtService, _ := jwt.NewService(testSecret, shortExpiry, testRefreshExpiry)
 	mockRepo := &mockUserRepository{}
-	service := NewAuthService(nil, mockRepo, &mockVerifyRepo{}, nil, nil, jwtService, testSecret, redisClient, nil, slog.Default(), []string{"admin", "rpg-admin"}, 3, time.Hour, nil).(*authService)
+	service := NewAuthService(nil, mockRepo, &mockVerifyRepo{}, nil, jwtService, testSecret, redisClient, nil, slog.Default(), 3, time.Hour).(*authService)
 
 	// Generate token
 	token, err := jwtService.GenerateAccessToken(1, "testuser", nil)
@@ -1066,7 +1023,7 @@ func TestRefreshToken_Success(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -1139,7 +1096,7 @@ func TestRefreshToken_ExpiredToken(t *testing.T) {
 	shortExpiry := 1 * time.Second
 	jwtService, _ := jwt.NewService(testSecret, testAccessExpiry, shortExpiry)
 	mockRepo := &mockUserRepository{}
-	service := NewAuthService(nil, mockRepo, &mockVerifyRepo{}, nil, nil, jwtService, testSecret, redisClient, nil, slog.Default(), []string{"admin", "rpg-admin"}, 3, time.Hour, nil).(*authService)
+	service := NewAuthService(nil, mockRepo, &mockVerifyRepo{}, nil, jwtService, testSecret, redisClient, nil, slog.Default(), 3, time.Hour).(*authService)
 
 	// Generate refresh token
 	token, err := jwtService.GenerateRefreshToken(1, "testuser", nil)
@@ -1239,7 +1196,7 @@ func TestRefreshToken_GraceTokenAccepted(t *testing.T) {
 
 	passwordHash := hashPassword(t, "testpassword")
 	mockRepo.findByUsernameOrEmailFunc = func(ctx context.Context, identifier string) (*models.User, error) {
-		return &models.User{ID: 1, Username: "testuser", PasswordHash: &passwordHash}, nil
+		return &models.User{ID: 1, Username: "testuser", PasswordHash: passwordHash}, nil
 	}
 
 	loginResult, err := service.Login(context.Background(), "testuser", "testpassword", false)
@@ -1284,7 +1241,7 @@ func TestRefreshToken_GraceTokenExpires(t *testing.T) {
 
 	passwordHash := hashPassword(t, "testpassword")
 	mockRepo.findByUsernameOrEmailFunc = func(ctx context.Context, identifier string) (*models.User, error) {
-		return &models.User{ID: 1, Username: "testuser", PasswordHash: &passwordHash}, nil
+		return &models.User{ID: 1, Username: "testuser", PasswordHash: passwordHash}, nil
 	}
 
 	loginResult, err := service.Login(context.Background(), "testuser", "testpassword", false)
@@ -1317,7 +1274,7 @@ func TestRefreshToken_DoubleRotationGrace(t *testing.T) {
 
 	passwordHash := hashPassword(t, "testpassword")
 	mockRepo.findByUsernameOrEmailFunc = func(ctx context.Context, identifier string) (*models.User, error) {
-		return &models.User{ID: 1, Username: "testuser", PasswordHash: &passwordHash}, nil
+		return &models.User{ID: 1, Username: "testuser", PasswordHash: passwordHash}, nil
 	}
 
 	loginResult, err := service.Login(context.Background(), "testuser", "testpassword", false)
@@ -1365,7 +1322,7 @@ func TestLogout_CleansGraceKey(t *testing.T) {
 
 	passwordHash := hashPassword(t, "testpassword")
 	mockRepo.findByUsernameOrEmailFunc = func(ctx context.Context, identifier string) (*models.User, error) {
-		return &models.User{ID: 1, Username: "testuser", PasswordHash: &passwordHash}, nil
+		return &models.User{ID: 1, Username: "testuser", PasswordHash: passwordHash}, nil
 	}
 
 	loginResult, err := service.Login(context.Background(), "testuser", "testpassword", false)
@@ -1398,112 +1355,6 @@ func TestLogout_CleansGraceKey(t *testing.T) {
 }
 
 // =============================================================================
-// ValidateToken Tests
-// =============================================================================
-
-func TestAuthValidateToken_ValidToken(t *testing.T) {
-	service, mr, _, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	token, err := service.jwtService.GenerateAccessToken(1, "testuser", nil)
-	if err != nil {
-		t.Fatalf("GenerateAccessToken() error = %v", err)
-	}
-
-	ttl, err := service.ValidateToken(token)
-
-	if err != nil {
-		t.Fatalf("ValidateToken() error = %v", err)
-	}
-
-	if ttl <= 0 {
-		t.Error("ValidateToken() should return positive TTL for valid token")
-	}
-
-	// TTL should be close to access expiry
-	expectedTTL := int64(testAccessExpiry.Seconds())
-	if ttl > expectedTTL || ttl < expectedTTL-5 {
-		t.Errorf("ValidateToken() TTL = %d, want close to %d", ttl, expectedTTL)
-	}
-}
-
-func TestAuthValidateToken_InvalidToken(t *testing.T) {
-	service, mr, _, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	_, err := service.ValidateToken("invalid-token")
-
-	if err == nil {
-		t.Error("ValidateToken() should fail for invalid token")
-	}
-}
-
-func TestAuthValidateToken_ExpiredToken(t *testing.T) {
-	// Create service with very short expiry
-	redisClient, mr := setupTestRedis(t)
-	defer mr.Close()
-
-	shortExpiry := 1 * time.Second
-	jwtService, err := jwt.NewService(testSecret, shortExpiry, testRefreshExpiry)
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	mockRepo := &mockUserRepository{}
-	service := NewAuthService(nil, mockRepo, &mockVerifyRepo{}, nil, nil, jwtService, testSecret, redisClient, nil, slog.Default(), []string{"admin", "rpg-admin"}, 3, time.Hour, nil).(*authService)
-
-	// Generate token
-	token, err := jwtService.GenerateAccessToken(1, "testuser", nil)
-	if err != nil {
-		t.Fatalf("GenerateAccessToken() error = %v", err)
-	}
-
-	// Wait for expiry
-	time.Sleep(shortExpiry + 100*time.Millisecond)
-
-	// Validate expired token
-	_, err = service.ValidateToken(token)
-
-	if err == nil {
-		t.Error("ValidateToken() should fail for expired token")
-	}
-}
-
-func TestValidateToken_AlmostExpired(t *testing.T) {
-	// Create service with short expiry
-	redisClient, mr := setupTestRedis(t)
-	defer mr.Close()
-
-	shortExpiry := 2 * time.Second
-	jwtService, err := jwt.NewService(testSecret, shortExpiry, testRefreshExpiry)
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-	mockRepo := &mockUserRepository{}
-	service := NewAuthService(nil, mockRepo, &mockVerifyRepo{}, nil, nil, jwtService, testSecret, redisClient, nil, slog.Default(), []string{"admin", "rpg-admin"}, 3, time.Hour, nil).(*authService)
-
-	// Generate token
-	token, err := jwtService.GenerateAccessToken(1, "testuser", nil)
-	if err != nil {
-		t.Fatalf("GenerateAccessToken() error = %v", err)
-	}
-
-	// Wait for most of the expiry
-	time.Sleep(1 * time.Second)
-
-	// Validate almost-expired token
-	ttl, err := service.ValidateToken(token)
-
-	if err != nil {
-		t.Fatalf("ValidateToken() error = %v", err)
-	}
-
-	// TTL should be around 1 second (maybe less due to JWT precision)
-	if ttl < 0 || ttl > 2 {
-		t.Errorf("ValidateToken() TTL = %d, want 0-2 for almost-expired token", ttl)
-	}
-}
-
-// =============================================================================
 // Concurrency Tests
 // =============================================================================
 
@@ -1517,7 +1368,7 @@ func TestConcurrentLogins(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     identifier,
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -1548,7 +1399,7 @@ func TestConcurrentRefreshToken(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -1583,341 +1434,6 @@ func TestConcurrentRefreshToken(t *testing.T) {
 	// Primary refresh + at least one grace refresh should succeed
 	if successCount < 2 {
 		t.Errorf("Expected at least 2 concurrent RefreshToken() to succeed (primary + grace), got %d/%d", successCount, numGoroutines)
-	}
-}
-
-// =============================================================================
-// Register Tests
-// =============================================================================
-
-func TestRegister_Success(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByUsernameFunc = func(ctx context.Context, username string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	mockRepo.findByEmailFunc = func(ctx context.Context, email string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	var createdUser *models.User
-	mockRepo.createFunc = func(ctx context.Context, user *models.User) error {
-		createdUser = user
-		user.ID = 3
-		return nil
-	}
-
-	result, err := service.Register(context.Background(), RegisterRequest{
-		Username: "newuser",
-		Email:    "new@example.com",
-		Password: "password123",
-	})
-
-	if err != nil {
-		t.Fatalf("Register() error = %v", err)
-	}
-
-	if result.UserID != 3 {
-		t.Errorf("Register() UserID = %d, want 3", result.UserID)
-	}
-
-	if result.Username != "newuser" {
-		t.Errorf("Register() Username = %s, want newuser", result.Username)
-	}
-
-	if result.Email != "new@example.com" {
-		t.Errorf("Register() Email = %s, want new@example.com", result.Email)
-	}
-
-	// Verify password was hashed with bcrypt
-	if err := bcrypt.CompareHashAndPassword([]byte(*createdUser.PasswordHash), []byte("password123")); err != nil {
-		t.Error("Register() should store a valid bcrypt hash")
-	}
-
-}
-
-func TestRegister_Success_WithRoleCode(t *testing.T) {
-	svc, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByUsernameFunc = func(ctx context.Context, username string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	mockRepo.findByEmailFunc = func(ctx context.Context, email string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	mockRepo.findRoleByCodeFunc = func(ctx context.Context, code string) (*models.Role, error) {
-		return &models.Role{ID: 2, Code: "read-only", Name: "Read Only"}, nil
-	}
-
-	mockRepo.createFunc = func(ctx context.Context, user *models.User) error {
-		user.ID = 4
-		return nil
-	}
-
-	var assignedRole string
-	svc.userRoleRepo = &mockUserRoleRepo{
-		assignRoleFunc: func(ctx context.Context, userID int64, roleCode string) error {
-			assignedRole = roleCode
-			return nil
-		},
-	}
-
-	result, err := svc.Register(context.Background(), RegisterRequest{
-		Username: "viewer",
-		Email:    "viewer@example.com",
-		Password: "password123",
-		RoleCode: "read-only",
-	})
-
-	if err != nil {
-		t.Fatalf("Register() error = %v", err)
-	}
-
-	if result.UserID != 4 {
-		t.Errorf("Register() UserID = %d, want 4", result.UserID)
-	}
-
-	if assignedRole != "read-only" {
-		t.Errorf("Register() assigned role = %s, want read-only", assignedRole)
-	}
-}
-
-func TestRegister_UsernameTaken(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByUsernameFunc = func(ctx context.Context, username string) (*models.User, error) {
-		return &models.User{ID: 1, Username: "existing"}, nil
-	}
-
-	_, err := service.Register(context.Background(), RegisterRequest{
-		Username: "existing",
-		Email:    "new@example.com",
-		Password: "password123",
-	})
-
-	if !errors.Is(err, ErrUsernameTaken) {
-		t.Errorf("Register() error = %v, want %v", err, ErrUsernameTaken)
-	}
-}
-
-func TestRegister_EmailTaken(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByUsernameFunc = func(ctx context.Context, username string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	mockRepo.findByEmailFunc = func(ctx context.Context, email string) (*models.User, error) {
-		return &models.User{ID: 1, Email: "taken@example.com"}, nil
-	}
-
-	_, err := service.Register(context.Background(), RegisterRequest{
-		Username: "newuser",
-		Email:    "taken@example.com",
-		Password: "password123",
-	})
-
-	if !errors.Is(err, ErrEmailTaken) {
-		t.Errorf("Register() error = %v, want %v", err, ErrEmailTaken)
-	}
-}
-
-func TestRegister_RoleNotAllowed(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByUsernameFunc = func(ctx context.Context, username string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	mockRepo.findByEmailFunc = func(ctx context.Context, email string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	_, err := service.Register(context.Background(), RegisterRequest{
-		Username: "newuser",
-		Email:    "new@example.com",
-		Password: "password123",
-		RoleCode: "admin",
-	})
-
-	if !errors.Is(err, ErrRoleNotAllowed) {
-		t.Errorf("Register() error = %v, want %v", err, ErrRoleNotAllowed)
-	}
-}
-
-func TestRegister_RpgAdminNotAllowed(t *testing.T) {
-	service, mr, _, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	_, err := service.Register(context.Background(), RegisterRequest{
-		Username: "newuser",
-		Email:    "new@example.com",
-		Password: "password123",
-		RoleCode: "rpg-admin",
-	})
-
-	if !errors.Is(err, ErrRoleNotAllowed) {
-		t.Errorf("Register() error = %v, want %v", err, ErrRoleNotAllowed)
-	}
-}
-
-func TestRegister_InvalidRoleCode(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByUsernameFunc = func(ctx context.Context, username string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	mockRepo.findByEmailFunc = func(ctx context.Context, email string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	mockRepo.findRoleByCodeFunc = func(ctx context.Context, code string) (*models.Role, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	// Use an allowed role code that doesn't exist in the database
-	_, err := service.Register(context.Background(), RegisterRequest{
-		Username: "newuser",
-		Email:    "new@example.com",
-		Password: "password123",
-		RoleCode: "demo-user",
-	})
-
-	if !errors.Is(err, ErrInvalidRoleCode) {
-		t.Errorf("Register() error = %v, want %v", err, ErrInvalidRoleCode)
-	}
-}
-
-func TestRegister_PasswordTooLongBytes(t *testing.T) {
-	service, mr, _, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	// 73 ASCII bytes exceeds bcrypt's 72-byte limit
-	_, err := service.Register(context.Background(), RegisterRequest{
-		Username: "newuser",
-		Email:    "new@example.com",
-		Password: strings.Repeat("a", 73),
-	})
-
-	if !errors.Is(err, ErrPasswordTooLong) {
-		t.Errorf("Register() error = %v, want ErrPasswordTooLong", err)
-	}
-}
-
-func TestRegister_PasswordExactly72Bytes(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByUsernameFunc = func(ctx context.Context, username string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	mockRepo.findByEmailFunc = func(ctx context.Context, email string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	mockRepo.createFunc = func(ctx context.Context, user *models.User) error {
-		user.ID = 1
-		return nil
-	}
-
-	// Exactly 72 bytes should succeed
-	result, err := service.Register(context.Background(), RegisterRequest{
-		Username: "newuser",
-		Email:    "new@example.com",
-		Password: strings.Repeat("a", 72),
-	})
-
-	if err != nil {
-		t.Errorf("Register() unexpected error: %v", err)
-	}
-	if result == nil {
-		t.Error("Register() result should not be nil")
-	}
-}
-
-func TestRegister_CreateFails(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByUsernameFunc = func(ctx context.Context, username string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	mockRepo.findByEmailFunc = func(ctx context.Context, email string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	mockRepo.createFunc = func(ctx context.Context, user *models.User) error {
-		return errors.New("database error")
-	}
-
-	_, err := service.Register(context.Background(), RegisterRequest{
-		Username: "newuser",
-		Email:    "new@example.com",
-		Password: "password123",
-	})
-
-	if err == nil {
-		t.Error("Register() should fail when Create fails")
-	}
-}
-
-func TestRegister_CreatesVerificationToken(t *testing.T) {
-	service, mr, mockRepo, mockVerify := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByUsernameFunc = func(ctx context.Context, username string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-	mockRepo.findByEmailFunc = func(ctx context.Context, email string) (*models.User, error) {
-		return nil, gorm.ErrRecordNotFound
-	}
-	mockRepo.createFunc = func(ctx context.Context, user *models.User) error {
-		user.ID = 5
-		return nil
-	}
-
-	var createdToken *models.VerificationToken
-	mockVerify.createFunc = func(ctx context.Context, token *models.VerificationToken) error {
-		createdToken = token
-		return nil
-	}
-
-	_, err := service.Register(context.Background(), RegisterRequest{
-		Username: "newuser",
-		Email:    "new@example.com",
-		Password: "password123",
-	})
-
-	if err != nil {
-		t.Fatalf("Register() error = %v", err)
-	}
-
-	if createdToken == nil {
-		t.Fatal("Register() should create a verification token")
-	}
-
-	if createdToken.UserID != 5 {
-		t.Errorf("VerificationToken.UserID = %d, want 5", createdToken.UserID)
-	}
-
-	if createdToken.Email != "new@example.com" {
-		t.Errorf("VerificationToken.Email = %s, want new@example.com", createdToken.Email)
-	}
-
-	if len(createdToken.Token) != 64 {
-		t.Errorf("VerificationToken.Token length = %d, want 64 hex chars", len(createdToken.Token))
 	}
 }
 
@@ -2095,7 +1611,7 @@ func TestUpdateProfile_ChangeEmail_ResetsVerification(t *testing.T) {
 			Username:      "testuser",
 			Email:         "old@example.com",
 			EmailVerified: true,
-			PasswordHash:  &existingHash,
+			PasswordHash:  existingHash,
 		}, nil
 	}
 	mockRepo.findByEmailFunc = func(ctx context.Context, email string) (*models.User, error) {
@@ -2145,7 +1661,7 @@ func TestUpdateProfile_EmailTaken(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Email:        "old@example.com",
-			PasswordHash: &takenHash,
+			PasswordHash: takenHash,
 		}, nil
 	}
 	mockRepo.findByEmailFunc = func(ctx context.Context, email string) (*models.User, error) {
@@ -2176,7 +1692,7 @@ func TestChangePassword_Success(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -2200,7 +1716,7 @@ func TestChangePassword_Success(t *testing.T) {
 	}
 
 	// Verify new password was hashed
-	if err := bcrypt.CompareHashAndPassword([]byte(*updatedUser.PasswordHash), []byte("newpassword123")); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(updatedUser.PasswordHash), []byte("newpassword123")); err != nil {
 		t.Error("ChangePassword() should store valid bcrypt hash of new password")
 	}
 }
@@ -2214,7 +1730,7 @@ func TestChangePassword_WrongCurrentPassword(t *testing.T) {
 	mockRepo.findByIDFunc = func(ctx context.Context, id int64) (*models.User, error) {
 		return &models.User{
 			ID:           1,
-			PasswordHash: &passwordHash,
+			PasswordHash: passwordHash,
 		}, nil
 	}
 
@@ -2271,13 +1787,10 @@ func TestLogin_TokenContainsEmailClaims(t *testing.T) {
 		Username:      "testuser",
 		Email:         "test@example.com",
 		EmailVerified: true,
-		PasswordHash:  &passwordHash,
+		PasswordHash:  passwordHash,
 	}
 
 	mockRepo.findByUsernameOrEmailFunc = func(ctx context.Context, identifier string) (*models.User, error) {
-		return user, nil
-	}
-	mockRepo.findByIDFunc = func(ctx context.Context, id int64) (*models.User, error) {
 		return user, nil
 	}
 
@@ -2398,9 +1911,8 @@ func setupTestAuthServiceWithEmail(t *testing.T) (*authService, *miniredis.Minir
 	}
 
 	svc := NewAuthService(
-		nil, mockRepo, mockVerify, nil, nil, jwtService, testSecret,
-		redisClient, mockEmail, slog.Default(), []string{"admin", "rpg-admin"}, 3, time.Hour,
-		nil,
+		nil, mockRepo, mockVerify, nil, jwtService, testSecret,
+		redisClient, mockEmail, slog.Default(), 3, time.Hour,
 	).(*authService)
 	return svc, mr, mockRepo, mockVerify, mockEmail
 }
@@ -2566,7 +2078,7 @@ func TestResetPassword_Success(t *testing.T) {
 			ID:           1,
 			Username:     "testuser",
 			Email:        "test@example.com",
-			PasswordHash: ptrString(hashPassword(t, "oldpassword")),
+			PasswordHash: hashPassword(t, "oldpassword"),
 		}, nil
 	}
 
@@ -2593,7 +2105,7 @@ func TestResetPassword_Success(t *testing.T) {
 	if updatedUser == nil {
 		t.Fatal("ResetPassword() should update user")
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(*updatedUser.PasswordHash), []byte("newpassword123")); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(updatedUser.PasswordHash), []byte("newpassword123")); err != nil {
 		t.Error("ResetPassword() should hash the new password correctly")
 	}
 	if !markUsedCalled {
@@ -2711,7 +2223,7 @@ func TestResetPassword_InvalidatesAllSessions(t *testing.T) {
 		return &models.User{
 			ID:           1,
 			Username:     "testuser",
-			PasswordHash: ptrString(hashPassword(t, "oldpassword")),
+			PasswordHash: hashPassword(t, "oldpassword"),
 		}, nil
 	}
 	mockRepo.updateFunc = func(ctx context.Context, user *models.User) error {
@@ -2738,306 +2250,6 @@ func TestResetPassword_InvalidatesAllSessions(t *testing.T) {
 }
 
 // =============================================================================
-// OAuth / Nullable PasswordHash Tests
-// =============================================================================
-
-func TestLogin_NilPasswordHash_ReturnsInvalidCredentials(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByUsernameOrEmailFunc = func(ctx context.Context, identifier string) (*models.User, error) {
-		return &models.User{
-			ID:           1,
-			Username:     "googleuser",
-			Email:        "google@example.com",
-			PasswordHash: nil,
-		}, nil
-	}
-
-	_, err := service.Login(context.Background(), "googleuser", "anypassword", false)
-	if !errors.Is(err, ErrInvalidCredentials) {
-		t.Errorf("Login() error = %v, want %v", err, ErrInvalidCredentials)
-	}
-}
-
-func TestUpdateProfile_OAuthUserCannotChangeEmail(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByIDFunc = func(ctx context.Context, id int64) (*models.User, error) {
-		return &models.User{
-			ID:           1,
-			Username:     "googleuser",
-			Email:        "old@example.com",
-			PasswordHash: nil,
-		}, nil
-	}
-
-	newEmail := "new@example.com"
-	_, err := service.UpdateProfile(context.Background(), 1, ProfileUpdateRequest{
-		Email: &newEmail,
-	})
-
-	if !errors.Is(err, ErrOAuthUserCannotChangeEmail) {
-		t.Errorf("UpdateProfile() error = %v, want %v", err, ErrOAuthUserCannotChangeEmail)
-	}
-}
-
-func TestUpdateProfile_OAuthUserCanChangeDisplayName(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByIDFunc = func(ctx context.Context, id int64) (*models.User, error) {
-		return &models.User{
-			ID:           1,
-			Username:     "googleuser",
-			Email:        "user@example.com",
-			PasswordHash: nil,
-		}, nil
-	}
-	mockRepo.updateFunc = func(ctx context.Context, user *models.User) error {
-		return nil
-	}
-
-	name := "New Name"
-	result, err := service.UpdateProfile(context.Background(), 1, ProfileUpdateRequest{
-		DisplayName: &name,
-	})
-
-	if err != nil {
-		t.Fatalf("UpdateProfile() error = %v", err)
-	}
-	if *result.DisplayName != "New Name" {
-		t.Errorf("UpdateProfile() display_name = %v, want New Name", *result.DisplayName)
-	}
-}
-
-func TestHasPassword_True(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	hash := hashPassword(t, "password")
-	mockRepo.findByIDFunc = func(ctx context.Context, id int64) (*models.User, error) {
-		return &models.User{ID: 1, PasswordHash: &hash}, nil
-	}
-
-	has, err := service.HasPassword(context.Background(), 1)
-	if err != nil {
-		t.Fatalf("HasPassword() error = %v", err)
-	}
-	if !has {
-		t.Error("HasPassword() = false, want true")
-	}
-}
-
-func TestHasPassword_False(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByIDFunc = func(ctx context.Context, id int64) (*models.User, error) {
-		return &models.User{ID: 1, PasswordHash: nil}, nil
-	}
-
-	has, err := service.HasPassword(context.Background(), 1)
-	if err != nil {
-		t.Fatalf("HasPassword() error = %v", err)
-	}
-	if has {
-		t.Error("HasPassword() = true, want false")
-	}
-}
-
-func TestSetPassword_Success(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByIDFunc = func(ctx context.Context, id int64) (*models.User, error) {
-		return &models.User{ID: 1, PasswordHash: nil}, nil
-	}
-
-	var updatedUser *models.User
-	mockRepo.updateFunc = func(ctx context.Context, user *models.User) error {
-		updatedUser = user
-		return nil
-	}
-
-	err := service.SetPassword(context.Background(), 1, "newpassword123")
-	if err != nil {
-		t.Fatalf("SetPassword() error = %v", err)
-	}
-
-	if updatedUser.PasswordHash == nil {
-		t.Fatal("SetPassword() should set password hash")
-	}
-	if err := bcrypt.CompareHashAndPassword([]byte(*updatedUser.PasswordHash), []byte("newpassword123")); err != nil {
-		t.Error("SetPassword() password hash does not match")
-	}
-}
-
-func TestSetPassword_TooShort(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByIDFunc = func(ctx context.Context, id int64) (*models.User, error) {
-		return &models.User{ID: 1, PasswordHash: nil}, nil
-	}
-
-	err := service.SetPassword(context.Background(), 1, "short")
-	if err == nil {
-		t.Error("SetPassword() should return error for short password")
-	}
-}
-
-func TestSetPassword_TooLong(t *testing.T) {
-	service, mr, _, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	longPassword := strings.Repeat("a", 73)
-	err := service.SetPassword(context.Background(), 1, longPassword)
-	if !errors.Is(err, ErrPasswordTooLong) {
-		t.Errorf("SetPassword() error = %v, want %v", err, ErrPasswordTooLong)
-	}
-}
-
-func TestGoogleAuthURL_Disabled(t *testing.T) {
-	service, mr, _, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	_, err := service.GoogleAuthURL("somestate")
-	if !errors.Is(err, ErrGoogleOAuthDisabled) {
-		t.Errorf("GoogleAuthURL() error = %v, want %v", err, ErrGoogleOAuthDisabled)
-	}
-}
-
-func TestGoogleCallback_Disabled(t *testing.T) {
-	service, mr, _, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	_, err := service.GoogleCallback(context.Background(), "somecode", false)
-	if !errors.Is(err, ErrGoogleOAuthDisabled) {
-		t.Errorf("GoogleCallback() error = %v, want %v", err, ErrGoogleOAuthDisabled)
-	}
-}
-
-func TestGetLinkedProviders_Empty(t *testing.T) {
-	svc, mr, _, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	// oauthRepo is nil in test setup, so we need a service with a mock
-	mockOAuth := &mockOAuthRepo{}
-	svc.oauthRepo = mockOAuth
-
-	providers, err := svc.GetLinkedProviders(context.Background(), 1)
-	if err != nil {
-		t.Fatalf("GetLinkedProviders() error = %v", err)
-	}
-	if len(providers) != 0 {
-		t.Errorf("GetLinkedProviders() = %v, want empty", providers)
-	}
-}
-
-func TestGetLinkedProviders_WithGoogle(t *testing.T) {
-	svc, mr, _, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockOAuth := &mockOAuthRepo{
-		findByUserIDFunc: func(ctx context.Context, userID int64) ([]models.OAuthAccount, error) {
-			return []models.OAuthAccount{
-				{Provider: "google", ProviderUserID: "123", UserID: userID, Email: "test@gmail.com"},
-			}, nil
-		},
-	}
-	svc.oauthRepo = mockOAuth
-
-	providers, err := svc.GetLinkedProviders(context.Background(), 1)
-	if err != nil {
-		t.Fatalf("GetLinkedProviders() error = %v", err)
-	}
-	if len(providers) != 1 || providers[0] != "google" {
-		t.Errorf("GetLinkedProviders() = %v, want [google]", providers)
-	}
-}
-
-func TestChangePassword_NilPasswordHash_ReturnsMismatch(t *testing.T) {
-	service, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	mockRepo.findByIDFunc = func(ctx context.Context, id int64) (*models.User, error) {
-		return &models.User{ID: 1, PasswordHash: nil}, nil
-	}
-
-	err := service.ChangePassword(context.Background(), 1, ChangePasswordRequest{
-		CurrentPassword: "anything",
-		NewPassword:     "newpassword123",
-	})
-
-	if !errors.Is(err, ErrPasswordMismatch) {
-		t.Errorf("ChangePassword() error = %v, want %v", err, ErrPasswordMismatch)
-	}
-}
-
-func TestSetPassword_AlreadySet_ReturnsError(t *testing.T) {
-	svc, mr, mockRepo, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	hash := hashPassword(t, "existing")
-	mockRepo.findByIDFunc = func(ctx context.Context, id int64) (*models.User, error) {
-		return &models.User{ID: 1, PasswordHash: &hash}, nil
-	}
-
-	err := svc.SetPassword(context.Background(), 1, "newpassword123")
-	if !errors.Is(err, ErrPasswordAlreadySet) {
-		t.Errorf("SetPassword() error = %v, want %v", err, ErrPasswordAlreadySet)
-	}
-}
-
-func TestSetPassword_TooShort_ReturnsSentinel(t *testing.T) {
-	svc, mr, _, _ := setupTestAuthService(t)
-	defer mr.Close()
-
-	err := svc.SetPassword(context.Background(), 1, "short")
-	if !errors.Is(err, ErrPasswordTooShort) {
-		t.Errorf("SetPassword() error = %v, want %v", err, ErrPasswordTooShort)
-	}
-}
-
-func TestOAuthUsername_TruncatesLongEmail(t *testing.T) {
-	longPrefix := strings.Repeat("a", 60)
-	username := oauthUsername(longPrefix + "@example.com")
-
-	if len(username) > 50 {
-		t.Errorf("oauthUsername() length = %d, want <= 50", len(username))
-	}
-	if len(username) != 50 {
-		t.Errorf("oauthUsername() length = %d, want 50 for long prefix", len(username))
-	}
-}
-
-func TestOAuthUsername_ShortEmail(t *testing.T) {
-	username := oauthUsername("alice@example.com")
-
-	if len(username) > 50 {
-		t.Errorf("oauthUsername() length = %d, want <= 50", len(username))
-	}
-	if !strings.HasPrefix(username, "alice-") {
-		t.Errorf("oauthUsername() = %s, want prefix alice-", username)
-	}
-	// alice(5) + dash(1) + hex(8) = 14
-	if len(username) != 14 {
-		t.Errorf("oauthUsername() length = %d, want 14", len(username))
-	}
-}
-
-func TestOAuthUsername_Uniqueness(t *testing.T) {
-	u1 := oauthUsername("same@example.com")
-	u2 := oauthUsername("same@example.com")
-
-	if u1 == u2 {
-		t.Error("oauthUsername() should generate unique usernames for same email")
-	}
-}
-
-// =============================================================================
 // Login with Email Tests
 // =============================================================================
 
@@ -3053,7 +2265,7 @@ func TestLogin_WithEmail(t *testing.T) {
 				ID:           1,
 				Username:     "testuser",
 				Email:        "test@example.com",
-				PasswordHash: &passwordHash,
+				PasswordHash: passwordHash,
 			}, nil
 		}
 		return nil, gorm.ErrRecordNotFound
@@ -3128,5 +2340,81 @@ func TestUpdateProfile_UsernameTaken(t *testing.T) {
 
 	if !errors.Is(err, ErrUsernameTaken) {
 		t.Errorf("UpdateProfile() error = %v, want %v", err, ErrUsernameTaken)
+	}
+}
+
+// =============================================================================
+// BootstrapAdmin Tests
+// =============================================================================
+
+func TestBootstrapAdmin_CreatesAdmin(t *testing.T) {
+	svc, mr, mockRepo, _ := setupTestAuthService(t)
+	defer mr.Close()
+
+	var createdUser *models.User
+	mockRepo.createFunc = func(ctx context.Context, user *models.User) error {
+		user.ID = 7
+		createdUser = user
+		return nil
+	}
+	var assignedUserID int64
+	var assignedRole string
+	svc.userRoleRepo = &mockUserRoleRepo{
+		assignRoleFunc: func(ctx context.Context, userID int64, roleCode string) error {
+			assignedUserID = userID
+			assignedRole = roleCode
+			return nil
+		},
+		hasRoleHolderFunc: func(ctx context.Context, roleCode string) (bool, error) {
+			return false, nil
+		},
+	}
+
+	created, err := svc.BootstrapAdmin(context.Background(), "admin@example.com", "bootstrap-pass")
+	if err != nil {
+		t.Fatalf("BootstrapAdmin() error = %v", err)
+	}
+	if !created {
+		t.Error("BootstrapAdmin() created = false, want true")
+	}
+	if createdUser == nil {
+		t.Fatal("BootstrapAdmin() should create a user")
+	}
+	if createdUser.Username != "admin" || createdUser.Email != "admin@example.com" || !createdUser.EmailVerified {
+		t.Errorf("BootstrapAdmin() user = %+v, want verified admin with admin@example.com", createdUser)
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(createdUser.PasswordHash), []byte("bootstrap-pass")); err != nil {
+		t.Error("BootstrapAdmin() should store a bcrypt hash of the password")
+	}
+	if assignedUserID != 7 || assignedRole != "admin" {
+		t.Errorf("BootstrapAdmin() assigned role %q to user %d, want admin to 7", assignedRole, assignedUserID)
+	}
+}
+
+func TestBootstrapAdmin_SkipsWhenAdminExists(t *testing.T) {
+	svc, mr, mockRepo, _ := setupTestAuthService(t)
+	defer mr.Close()
+
+	var checkedRole string
+	svc.userRoleRepo = &mockUserRoleRepo{
+		hasRoleHolderFunc: func(ctx context.Context, roleCode string) (bool, error) {
+			checkedRole = roleCode
+			return true, nil
+		},
+	}
+	mockRepo.createFunc = func(ctx context.Context, user *models.User) error {
+		t.Error("BootstrapAdmin() should not create a user when an admin exists")
+		return nil
+	}
+
+	created, err := svc.BootstrapAdmin(context.Background(), "admin@example.com", "bootstrap-pass")
+	if err != nil {
+		t.Fatalf("BootstrapAdmin() error = %v", err)
+	}
+	if created {
+		t.Error("BootstrapAdmin() created = true, want false")
+	}
+	if checkedRole != "admin" {
+		t.Errorf("BootstrapAdmin() checked role %q, want admin", checkedRole)
 	}
 }
